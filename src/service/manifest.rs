@@ -765,6 +765,7 @@ fn with_operation_context(index: usize, kind: &str, error: Error) -> Error {
     match error {
         Error::CliUsage(_) | Error::Model(_) => Error::cli_usage(message),
         Error::Workspace(_) => Error::workspace(message),
+        Error::TargetIssueNotFound { .. } => Error::workspace(message),
         Error::Conflict(_) => Error::conflict(message),
         // ValidationError maps to exit 4, the same as Conflict.
         Error::Validation(_) => Error::conflict(message),

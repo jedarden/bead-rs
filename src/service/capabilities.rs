@@ -86,6 +86,10 @@ pub struct Capabilities {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentErgonomicsCapabilities {
     pub version: u32,
+    #[serde(default)]
+    pub targeted_claim: bool,
+    #[serde(default)]
+    pub positional_id: bool,
     pub issue_documents: IssueDocumentShapes,
     pub json_selectors: Vec<String>,
     pub claim_credential_environment: Vec<String>,
@@ -310,6 +314,8 @@ pub fn generate_capabilities_with_secret_mode(
         ],
         agent_ergonomics: Some(AgentErgonomicsCapabilities {
             version: 1,
+            targeted_claim: true,
+            positional_id: true,
             issue_documents: IssueDocumentShapes {
                 list_json: "array".to_string(),
                 list_jsonl: "object-per-line".to_string(),

@@ -1100,6 +1100,7 @@ Twenty competing claimants must never receive the same successful issue ID.
 
 EXAMPLES:
   bead claim --assignee alice --json          # Claim with JSON output
+  bead claim bead-a1b2c3d4 --assignee alice    # Claim exactly this ready issue
   bead claim --assignee 'Team Backend'        # Claim with team assignee
   bead claim --assignee worker-1              # Claim for automated worker
 
@@ -1160,6 +1161,10 @@ LEASE EXPIRY:
   from corrupting work that has been reassigned to other agents."
 )]
 pub struct ClaimOptions {
+    /// Claim this named ready issue instead of selecting from the frontier
+    #[arg(value_name = "ID")]
+    pub id: Option<String>,
+
     /// Assignee name (required)
     #[arg(long)]
     pub assignee: String,

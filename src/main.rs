@@ -28,6 +28,13 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args = rewrite_bare_issue_id(std::env::args_os().collect());
+    let args = match normalize_positional_id(args) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("bead: {message}");
+            return ExitCode::from(2);
+        }
+    };
     let args = match normalize_output_selector_arguments(args) {
         Ok(args) => args,
         Err(message) => {
@@ -49,6 +56,15 @@ fn main() -> ExitCode {
         }
     };
 
+    if let Command::Claim(opts) = &cli.command {
+        if opts.id.is_some() && (opts.renew_lease || opts.fencing_token.is_some()) {
+            eprintln!(
+                "bead: claim ID claims new work and cannot be combined with --renew-lease or --fencing-token"
+            );
+            return ExitCode::from(2);
+        }
+    }
+
     // Execute command
     let result = execute_command(cli);
 
@@ -59,6 +75,119 @@ fn main() -> ExitCode {
             ExitCode::from(err.exit_code() as u8)
         }
     }
+}
+
+/// Alias the first issue-shaped positional token to a leaf command's required
+/// `--id`. Clap's command metadata determines the covered leaves, so adding a
+/// future required single-ID option also adds the alias without a second list.
+fn normalize_positional_id(mut args: Vec<OsString>) -> std::result::Result<Vec<OsString>, String> {
+    let Some((command, path)) = selected_clap_command(&args) else {
+        return Ok(args);
+    };
+    if !command
+        .get_arguments()
+        .any(|argument| argument.get_long() == Some("id") && argument.is_required_set())
+    {
+        return Ok(args);
+    }
+
+    let mut positional = None;
+    let mut option_id = None;
+    let mut delimiter = None;
+    let root = Cli::command();
+    let mut path_index = 0;
+    let mut index = 1;
+    while index < args.len() {
+        let Some(token) = args[index].to_str() else {
+            return Ok(args);
+        };
+        if token == "--" {
+            // A positional ID after `--` is still a positional ID.
+            delimiter = Some(index);
+            index += 1;
+            if let Some(value) = args.get(index).and_then(|value| value.to_str()) {
+                if looks_like_issue_id(value) {
+                    positional = Some((index, value.to_string()));
+                }
+            }
+            break;
+        }
+        if let Some(long) = token.strip_prefix("--") {
+            let (name, attached) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            if name == "id" {
+                option_id = attached
+                    .map(str::to_string)
+                    .or_else(|| args.get(index + 1)?.to_str().map(str::to_string));
+            }
+            let argument = command
+                .get_arguments()
+                .chain(root.get_arguments())
+                .find(|argument| argument.get_long() == Some(name));
+            if argument.is_none() && name != "format" {
+                return Ok(args);
+            }
+            let takes_value = name == "format"
+                || argument.is_some_and(|argument| argument.get_action().takes_values());
+            index += if takes_value && attached.is_none() {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if token.starts_with('-') && token != "-" {
+            let short = token.chars().nth(1);
+            let argument = short.and_then(|short| {
+                command
+                    .get_arguments()
+                    .chain(root.get_arguments())
+                    .find(|argument| argument.get_short() == Some(short))
+            });
+            let Some(argument) = argument else {
+                return Ok(args);
+            };
+            let takes_value = argument.get_action().takes_values();
+            index += if takes_value && token.len() == 2 {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if path
+            .get(path_index)
+            .is_some_and(|component| component == token)
+        {
+            path_index += 1;
+        } else if path_index == path.len() && looks_like_issue_id(token) {
+            positional = Some((index, token.to_string()));
+        } else if path_index == path.len() {
+            return Ok(args);
+        }
+        index += 1;
+    }
+
+    if let Some((index, value)) = positional {
+        if let Some(option) = option_id {
+            if option != value {
+                return Err(format!(
+                    "both --id and positional issue ID given and they differ: '--id {option}' vs '{value}'"
+                ));
+            }
+            args.remove(index);
+        } else {
+            if let Some(delimiter_index) = delimiter {
+                args.remove(delimiter_index);
+                let index = index - 1;
+                args.splice(index..index, [OsString::from("--id")]);
+                return Ok(args);
+            }
+            args.splice(index..index, [OsString::from("--id")]);
+        }
+    }
+    Ok(args)
 }
 
 /// Normalize the shared JSON output selectors before Clap parses a
@@ -1591,7 +1720,22 @@ fn cmd_claim(opts: cli::ClaimOptions) -> Result<()> {
     };
 
     // Perform claim based on policy
-    let (enhanced_result, claim_result) = if matches!(policy, SchedulingPolicy::FifoV1) {
+    let (enhanced_result, claim_result) = if let Some(id) = opts.id.as_deref() {
+        let enhanced = service::claim::claim_targeted_issue(
+            &tx,
+            id,
+            &opts.assignee,
+            opts.lease_ttl,
+            opts.single_claim,
+            &policy,
+        )?;
+        let claim = ClaimResult {
+            bead_id: enhanced.bead_id.clone(),
+            assignee: enhanced.assignee.clone(),
+            claim_epoch: enhanced.claim_epoch,
+        };
+        (enhanced, claim)
+    } else if matches!(policy, SchedulingPolicy::FifoV1) {
         // Use existing FIFO claim for backward compatibility
         let enhanced = service::claim_issue_with_lease_and_sort(
             &tx,
@@ -6297,4 +6441,132 @@ fn cmd_watchdog(opts: cli::WatchdogOptions) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod positional_id_tests {
+    use super::*;
+
+    fn required_id_leaves(command: &clap::Command, path: Vec<String>, leaves: &mut Vec<String>) {
+        if command
+            .get_arguments()
+            .any(|argument| argument.get_long() == Some("id") && argument.is_required_set())
+        {
+            leaves.push(path.join(" "));
+        }
+        for child in command.get_subcommands() {
+            let mut child_path = path.clone();
+            child_path.push(child.get_name().to_string());
+            required_id_leaves(child, child_path, leaves);
+        }
+    }
+
+    #[test]
+    fn every_required_id_leaf_accepts_positional_alias() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["why"], &[]),
+            (
+                &["compare"],
+                &["--source", "native-v1", "--target", "needle-v1"],
+            ),
+            (
+                &["ref", "add"],
+                &["--namespace", "github", "--key", "issue", "--value", "42"],
+            ),
+            (
+                &["ref", "remove"],
+                &["--namespace", "github", "--key", "issue"],
+            ),
+            (&["ref", "list"], &[]),
+            (
+                &["data", "set"],
+                &[
+                    "--namespace",
+                    "config",
+                    "--schema-ref",
+                    "schema:v1",
+                    "--value",
+                    "{}",
+                ],
+            ),
+            (&["data", "get"], &["--namespace", "config"]),
+            (&["data", "list"], &[]),
+            (&["data", "remove"], &["--namespace", "config"]),
+            (
+                &["recurrence", "create"],
+                &["--title", "Daily", "--base-title-template", "Daily {n}"],
+            ),
+            (&["recurrence", "show"], &[]),
+            (&["recurrence", "delete"], &[]),
+            (&["recurrence", "materialize"], &[]),
+            (&["recurrence", "history"], &[]),
+        ];
+        let mut actual = Vec::new();
+        required_id_leaves(&Cli::command(), Vec::new(), &mut actual);
+        actual.sort();
+        let mut expected: Vec<String> = cases.iter().map(|(path, _)| path.join(" ")).collect();
+        expected.sort();
+        assert_eq!(
+            actual, expected,
+            "update positional coverage when --id help changes"
+        );
+
+        for (path, flags) in cases {
+            let positional = std::iter::once("bead")
+                .chain(path.iter().copied())
+                .chain(std::iter::once("test-a1b2c3d4"))
+                .chain(flags.iter().copied())
+                .map(OsString::from)
+                .collect();
+            let explicit: Vec<OsString> = std::iter::once("bead")
+                .chain(path.iter().copied())
+                .chain(["--id", "test-a1b2c3d4"])
+                .chain(flags.iter().copied())
+                .map(OsString::from)
+                .collect();
+            let parsed = Cli::try_parse_from(normalize_positional_id(positional).unwrap()).unwrap();
+            let baseline = Cli::try_parse_from(explicit).unwrap();
+            assert_eq!(
+                format!("{parsed:?}"),
+                format!("{baseline:?}"),
+                "{}",
+                path.join(" ")
+            );
+        }
+    }
+
+    #[test]
+    fn positional_id_conflict_names_both_values_before_workspace_access() {
+        let args = ["bead", "why", "test-a1b2c3d4", "--id", "test-ffffeeee"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(
+            normalize_positional_id(args).unwrap_err(),
+            "both --id and positional issue ID given and they differ: '--id test-ffffeeee' vs 'test-a1b2c3d4'"
+        );
+        let args = ["bead", "why", "test-a1b2c3d4", "--id", "test-a1b2c3d4"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert!(Cli::try_parse_from(normalize_positional_id(args).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn positional_id_only_rewrites_the_first_issue_shaped_argument() {
+        let after_delimiter = ["bead", "why", "--", "test-a1b2c3d4"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert!(Cli::try_parse_from(normalize_positional_id(after_delimiter).unwrap()).is_ok());
+
+        let unknown_first = ["bead", "why", "unknown", "test-a1b2c3d4"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let normalized = normalize_positional_id(unknown_first).unwrap();
+        assert_eq!(normalized[2], "unknown");
+        assert_eq!(normalized[3], "test-a1b2c3d4");
+        assert_eq!(normalized.len(), 4);
+    }
 }

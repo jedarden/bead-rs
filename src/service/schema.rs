@@ -3271,9 +3271,9 @@ fn field_semantics(document: &str, name: &str) -> FieldSemantics {
             operations: &["capabilities"],
             has_default: false,
             default: Value::Null,
-            example: json!({"version":1,"issue_documents":{"list_json":"array","list_jsonl":"object-per-line","show_json":"object","create_json":"object","history_json":"array","dependency_list_json":"array","count_json":"object"},"json_selectors":["--json","--format json"],"claim_credential_environment":["NEEDLE_BEAD_ID","NEEDLE_BEAD_FENCING_TOKEN"],"text_sources":["inline","file","stdin"],"shortcuts":["ready","search","list-all","list-search","list-count","dependency-list","bare-id","history","positional-labels"]}),
+            example: json!({"version":1,"targeted_claim":true,"positional_id":true,"issue_documents":{"list_json":"array","list_jsonl":"object-per-line","show_json":"object","create_json":"object","history_json":"array","dependency_list_json":"array","count_json":"object"},"json_selectors":["--json","--format json"],"claim_credential_environment":["NEEDLE_BEAD_ID","NEEDLE_BEAD_FENCING_TOKEN"],"text_sources":["inline","file","stdin"],"shortcuts":["ready","search","list-all","list-search","list-count","dependency-list","bare-id","history","positional-labels"]}),
             invariants: &[
-                "optional versioned object advertising agent-facing JSON document shapes, output selectors, credential environment, text sources, and command shortcuts",
+                "optional versioned object advertising agent-facing JSON document shapes, output selectors, credential environment, text sources, command shortcuts, targeted claim, and positional issue IDs",
                 "list_json is one array, list_jsonl is one object per line, and show_json and create_json are one object",
                 "absent from producers that do not support this extension",
             ],

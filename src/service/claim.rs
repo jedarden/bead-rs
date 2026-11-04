@@ -496,6 +496,171 @@ pub fn claim_issue_with_lease_and_sort(
     })
 }
 
+/// Claim exactly `id` under the same readiness rules as a frontier claim.
+///
+/// The caller supplies an IMMEDIATE transaction and commits only on success.
+/// Ranking policy never changes whether the named issue is eligible. Refusal
+/// checks are ordered so callers receive the stable reason specified for a
+/// target that violates more than one readiness condition.
+pub fn claim_targeted_issue(
+    tx: &Transaction,
+    id: &str,
+    assignee: &str,
+    lease_ttl_seconds: Option<u64>,
+    single_claim: bool,
+    policy: &SchedulingPolicy,
+) -> Result<EnhancedClaimResult> {
+    let _secret_write = super::secret_boundary::guard_pairs(
+        tx,
+        "claim:targeted",
+        "cli",
+        &[("id", id), ("assignee", assignee)],
+    )?;
+    release_expired_resource_locks(tx)?;
+
+    let state: Option<(String, Option<String>, bool)> = tx
+        .query_row(
+            "SELECT base_status, assignee, manual_blocked FROM issues WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((status, assigned_to, manual_blocked)) = state else {
+        return Err(Error::TargetIssueNotFound { id: id.to_string() });
+    };
+    enforce_single_claim(tx, assignee, single_claim)?;
+    let refuse = |code: &str, message: String| Error::ClaimRefused {
+        code: code.to_string(),
+        message,
+    };
+    if status != "open" {
+        return Err(refuse(
+            "not_open",
+            format!("issue '{id}' is not open (status: {status})"),
+        ));
+    }
+    if let Some(holder) = assigned_to {
+        return Err(refuse(
+            "assigned",
+            format!("issue '{id}' is assigned to '{holder}'"),
+        ));
+    }
+
+    let blockers = {
+        let mut stmt = tx.prepare(
+            "SELECT blocker.id FROM dependencies d
+             JOIN issues blocker ON blocker.id = d.blocker_issue_id
+             WHERE d.blocked_issue_id = ?1 AND d.kind = 'blocks'
+               AND blocker.base_status != 'closed'
+             ORDER BY blocker.id ASC",
+        )?;
+        stmt.query_map([id], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    if manual_blocked || !blockers.is_empty() {
+        let mut reasons = Vec::with_capacity(blockers.len() + 1);
+        if manual_blocked {
+            reasons.push("manual block".to_string());
+        }
+        reasons.extend(blockers);
+        return Err(refuse(
+            "blocked",
+            format!("issue '{id}' is blocked by: {}", reasons.join(", ")),
+        ));
+    }
+
+    // The lock predicate matches the ready-frontier query, including lease
+    // expiry. Choosing the first key makes the refusal stable across runs.
+    let conflict: Option<(String, String)> = tx
+        .query_row(
+            "SELECT candidate_key.resource_key, held_lock.issue_id
+             FROM issue_resource_keys candidate_key
+             JOIN resource_locks held_lock
+               ON held_lock.resource_key = candidate_key.resource_key
+             WHERE candidate_key.issue_id = ?1
+               AND held_lock.issue_id != candidate_key.issue_id
+               AND (held_lock.lease_fencing_token IS NULL OR EXISTS (
+                   SELECT 1 FROM leases active_lease
+                   WHERE active_lease.issue_id = held_lock.issue_id
+                     AND active_lease.fencing_token = held_lock.lease_fencing_token
+                     AND active_lease.expires_at > ?2
+               ))
+             ORDER BY candidate_key.resource_key ASC, held_lock.issue_id ASC
+             LIMIT 1",
+            rusqlite::params![id, crate::service::resource_locks::now_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((key, holder)) = conflict {
+        return Err(refuse(
+            "excluded",
+            format!(
+                "issue '{id}' is excluded from the ready frontier by resource lock '{key}' held by '{holder}'"
+            ),
+        ));
+    }
+
+    // Intelligent policies track a workspace claim sequence for later
+    // frontier ranking; the named target remains independent of that rank.
+    let workspace_sequence = if matches!(policy, SchedulingPolicy::FifoV1) {
+        None
+    } else {
+        let sequence = scheduling::increment_workspace_sequence(tx)?;
+        scheduling::update_claim_scheduling_state(tx, id, sequence)?;
+        Some(sequence)
+    };
+    let now = OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "unknown".to_string());
+    tx.execute(
+        "UPDATE issues SET base_status = 'in_progress', assignee = ?1,
+             updated_at = ?2, revision = revision + 1 WHERE id = ?3",
+        [assignee, &now, id],
+    )?;
+    let claim_epoch = mint_claim_epoch(tx, id)?;
+    let lease = lease_ttl_seconds
+        .map(|ttl| create_lease(tx, id, assignee, ttl, claim_epoch))
+        .transpose()?;
+    acquire_issue_locks(tx, id, lease.as_ref().map(|lease| lease.fencing_token))?;
+
+    let mut detail = if let Some(sequence) = workspace_sequence {
+        json!({
+            "policy": policy.as_str(),
+            "resulting_base_status": "in_progress",
+            "workspace_sequence": sequence,
+            "claim_epoch": claim_epoch,
+            "intelligent_scheduling": true,
+            "targeted": true
+        })
+    } else {
+        json!({
+            "policy": "fifo-v1",
+            "resulting_base_status": "in_progress",
+            "claim_epoch": claim_epoch,
+            "with_lease": lease.is_some(),
+            "targeted": true
+        })
+    };
+    if let Some(ttl) = lease_ttl_seconds {
+        detail["lease_ttl_seconds"] = json!(ttl);
+        if workspace_sequence.is_some() {
+            detail["with_lease"] = json!(true);
+        }
+    }
+    tx.execute(
+        "INSERT INTO events (issue_id, kind, actor, time, detail)
+         VALUES (?1, 'claimed', ?2, ?3, ?4)",
+        rusqlite::params![id, assignee, now, detail.to_string()],
+    )?;
+
+    Ok(EnhancedClaimResult {
+        bead_id: Some(id.to_string()),
+        assignee: assignee.to_string(),
+        claim_epoch: Some(claim_epoch),
+        lease,
+    })
+}
+
 /// Handle lease renewal instead of new claim
 fn claim_with_renewal(
     tx: &Transaction,

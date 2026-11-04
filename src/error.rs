@@ -25,6 +25,10 @@ pub enum Error {
     #[error("Workspace error: {0}")]
     Workspace(String),
 
+    /// A named claim target does not exist (exit 3).
+    #[error("Issue {id} not found")]
+    TargetIssueNotFound { id: String },
+
     /// Conflict, invalid transition, or dependency cycle (exit 4)
     #[error("Conflict: {0}")]
     #[allow(dead_code)]
@@ -143,7 +147,7 @@ impl Error {
     pub fn exit_code(&self) -> i32 {
         match self {
             Error::CliUsage(_) | Error::Model(_) => 2,
-            Error::Workspace(_) => 3,
+            Error::Workspace(_) | Error::TargetIssueNotFound { .. } => 3,
             Error::Conflict(_)
             | Error::Validation(_)
             | Error::LeaseExpired(_)

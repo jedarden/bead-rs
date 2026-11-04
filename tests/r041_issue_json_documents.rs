@@ -184,6 +184,8 @@ fn capabilities_advertise_issue_document_shapes() {
     let temp = tempfile::tempdir().unwrap();
     let capabilities = json_output(run(temp.path(), &["capabilities"]));
     assert_eq!(capabilities["agent_ergonomics"]["version"], 1);
+    assert_eq!(capabilities["agent_ergonomics"]["targeted_claim"], true);
+    assert_eq!(capabilities["agent_ergonomics"]["positional_id"], true);
     assert_eq!(
         capabilities["agent_ergonomics"]["issue_documents"],
         json!({
