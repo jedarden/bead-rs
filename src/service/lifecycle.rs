@@ -96,16 +96,23 @@ pub fn enforce_claimant_credential(
     fencing_token: Option<i64>,
     override_claim: Option<&str>,
 ) -> Result<()> {
+    enforce_claimant_credential_as(tx, id, assignee, fencing_token, override_claim, "operator")
+}
+
+fn enforce_claimant_credential_as(
+    tx: &Transaction,
+    id: &str,
+    assignee: Option<&str>,
+    fencing_token: Option<i64>,
+    override_claim: Option<&str>,
+    actor: &str,
+) -> Result<()> {
     let _scan = super::secret_boundary::guard_pairs(
         tx,
         &super::secret_boundary::selector("issue", id),
         "operator",
         &[("override_claim", override_claim.unwrap_or(""))],
     )?;
-    let Some(current_assignee) = assignee else {
-        return Ok(());
-    };
-
     if let Some(reason) = override_claim {
         let trimmed = reason.trim();
         if trimmed.is_empty() {
@@ -113,28 +120,45 @@ pub fn enforce_claimant_credential(
                 "--override-claim requires a non-empty recovery reason",
             ));
         }
-
-        // Only a live claim epoch is something to override; on an unowned or
-        // legacy (pre-fencing) issue the flag is accepted but audits nothing.
-        let epoch = current_claim_epoch(tx, id)?;
-        if epoch > 0 {
-            let now = time::OffsetDateTime::now_utc()
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_else(|_| "unknown".to_string());
-            append_event(
-                tx,
-                Some(id),
-                "claim_override",
-                &json!({
-                    "prior_assignee": current_assignee,
-                    "claim_epoch": epoch,
-                    "presented_fencing_token": fencing_token,
-                    "reason": trimmed,
-                    "actor": "operator",
-                }),
-                &now,
-            )?;
+        let actor = actor.trim();
+        if actor.is_empty() {
+            return Err(Error::validation(
+                "--actor requires a non-empty operator identity",
+            ));
         }
+    }
+
+    let Some(current_assignee) = assignee else {
+        if override_claim.is_some() {
+            return Err(Error::validation(
+                "--override-claim requires a claimed issue",
+            ));
+        }
+        return Ok(());
+    };
+
+    if let Some(reason) = override_claim {
+        let trimmed = reason.trim();
+        let actor = actor.trim();
+
+        let epoch = current_claim_epoch(tx, id)?;
+        if epoch <= 0 {
+            return Err(Error::validation("--override-claim requires a claim epoch"));
+        }
+        let now = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| "unknown".to_string());
+        let detail = json!({
+            "prior_assignee": current_assignee,
+            "claim_epoch": epoch,
+            "presented_fencing_token": fencing_token,
+            "reason": trimmed,
+            "actor": actor,
+        });
+        tx.execute(
+            "INSERT INTO events (issue_id, kind, actor, detail, time) VALUES (?1, 'claim_override', ?2, ?3, ?4)",
+            (id, actor, serde_json::to_string(&detail)?, &now),
+        )?;
         return Ok(());
     }
 
@@ -393,7 +417,7 @@ pub fn release_issue(
     if_revision: Option<i64>,
     fencing_token: Option<i64>,
 ) -> Result<String> {
-    release_issue_with_override(conn, id, if_revision, fencing_token, None)
+    release_issue_with_override(conn, id, if_revision, fencing_token, None, None)
 }
 
 /// Release an issue, optionally using an audited claim-recovery override.
@@ -403,6 +427,7 @@ pub fn release_issue_with_override(
     if_revision: Option<i64>,
     fencing_token: Option<i64>,
     override_claim: Option<&str>,
+    actor: Option<&str>,
 ) -> Result<String> {
     let _scan = super::secret_boundary::guard_pairs(
         conn,
@@ -431,7 +456,19 @@ pub fn release_issue_with_override(
 
     // Enforce the claim-epoch credential (or apply the audited override) while
     // the issue is claimed
-    validate_claimant_credential(&tx, id, &issue, fencing_token, override_claim)?;
+    if let Some(reason) = override_claim {
+        let actor = actor.ok_or_else(|| Error::validation("--override-claim requires --actor"))?;
+        enforce_claimant_credential_as(
+            &tx,
+            id,
+            issue.assignee.as_deref(),
+            fencing_token,
+            Some(reason),
+            actor,
+        )?;
+    } else {
+        validate_claimant_credential(&tx, id, &issue, fencing_token, None)?;
+    }
 
     let result = release_issue_impl(&mut tx, &issue)?;
 

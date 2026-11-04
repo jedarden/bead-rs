@@ -3079,13 +3079,7 @@ pub fn run_starvation_recovery(
         if force {
             // Release stale in-progress beads using proper lifecycle service
             for (id, title, age_seconds) in &stale_beads {
-                match crate::service::lifecycle::release_issue_with_override(
-                    &conn,
-                    id,
-                    None,
-                    None,
-                    Some("doctor --repair: released stale in-progress claim"),
-                ) {
+                match crate::service::lifecycle::release_issue(&conn, id, None, None) {
                     Ok(_) => {
                         writeln!(
                             log_file,

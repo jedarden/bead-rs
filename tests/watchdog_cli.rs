@@ -63,7 +63,7 @@ fn event_count(workspace: &Path) -> i64 {
 }
 
 #[test]
-fn dry_run_reports_a_forced_release_without_mutating() {
+fn dry_run_reports_stale_claim_without_promising_an_override() {
     let temp = tempfile::tempdir().unwrap();
     let id = stale_claim(temp.path());
     let before = event_count(temp.path());
@@ -81,11 +81,8 @@ fn dry_run_reports_a_forced_release_without_mutating() {
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
 
-    assert_eq!(report["released_beads"].as_array().unwrap().len(), 1);
-    assert!(report["released_beads"][0]["reason"]
-        .as_str()
-        .unwrap()
-        .contains("DRY-RUN"));
+    assert!(report["released_beads"].as_array().unwrap().is_empty());
+    assert_eq!(report["stale_beads"].as_array().unwrap().len(), 1);
     assert_eq!(
         issue_state(temp.path(), &id),
         (
@@ -98,7 +95,7 @@ fn dry_run_reports_a_forced_release_without_mutating() {
 }
 
 #[test]
-fn force_releases_a_stale_claim_and_audits_the_override() {
+fn force_cannot_override_a_stale_claim_without_a_credential() {
     let temp = tempfile::tempdir().unwrap();
     let id = stale_claim(temp.path());
     let before = event_count(temp.path());
@@ -109,9 +106,15 @@ fn force_releases_a_stale_claim_and_audits_the_override() {
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
 
-    assert_eq!(report["released_beads"].as_array().unwrap().len(), 1);
-    assert_eq!(issue_state(temp.path(), &id), ("open".to_string(), None));
-    assert!(event_count(temp.path()) >= before + 2);
+    assert!(report["released_beads"].as_array().unwrap().is_empty());
+    assert_eq!(
+        issue_state(temp.path(), &id),
+        (
+            "in_progress".to_string(),
+            Some("watchdog-test-worker".to_string())
+        )
+    );
+    assert_eq!(event_count(temp.path()), before);
 
     let conn = Connection::open(temp.path().join(".beads/beads.db")).unwrap();
     let override_events: i64 = conn
@@ -121,6 +124,6 @@ fn force_releases_a_stale_claim_and_audits_the_override() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(override_events, 1);
-    assert!(temp.path().join(".beads/watchdog-releases.jsonl").exists());
+    assert_eq!(override_events, 0);
+    assert!(!temp.path().join(".beads/watchdog-releases.jsonl").exists());
 }

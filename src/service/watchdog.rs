@@ -1,10 +1,9 @@
-//! Watchdog service for monitoring and auto-releasing stale bead claims
+//! Watchdog service for monitoring stale bead claims
 //!
 //! This module provides the watchdog functionality that:
 //! - Scans for in_progress beads exceeding a time threshold
 //! - Uses store-native lease expiry detection (R002 fencing), not process-name search
-//! - Automatically releases beads with expired leases
-//! - Logs all actions to .beads/watchdog-releases.jsonl
+//! - Reports claims that need explicit operator recovery when fenced
 //!
 //! The watchdog does NOT use process-name search heuristics. Detection is based
 //! exclusively on lease expiry for leased claims, and time-based threshold for
@@ -24,9 +23,9 @@ use std::path::{Path, PathBuf};
 pub struct WatchdogConfig {
     /// Maximum age of an in_progress bead before it's considered stale
     pub threshold: Duration,
-    /// Whether to report releases without applying them
+    /// Whether to report without attempting a release
     pub dry_run: bool,
-    /// Whether to release stale claims even when no lease has expired
+    /// Whether to attempt release even when no lease has expired
     pub force: bool,
     /// Path to the watchdog releases log
     pub log_path: PathBuf,
@@ -237,25 +236,10 @@ pub fn run_watchdog(conn: &Connection, config: WatchdogConfig) -> Result<Watchdo
             if lease_expired || config.force {
                 // Lease expired or force mode - release the bead
                 if !config.dry_run {
-                    // The watchdog is an
-                    // automated recovery actor: it holds no claim-epoch
-                    // credential, so the release rides the audited
-                    // --override-claim path (distinct `claim_override` event)
-                    // instead of bypassing the fence.
-                    match crate::service::lifecycle::release_issue_with_override(
-                        conn,
-                        &issue.id,
-                        None,
-                        None,
-                        Some(if lease_expired {
-                            format!(
-                                "watchdog auto-release: lease expired for assignee '{assignee}'"
-                            )
-                        } else {
-                            "watchdog force release: stale in-progress claim".to_string()
-                        })
-                        .as_deref(),
-                    ) {
+                    // Automated watchdog checks cannot authorize operator
+                    // recovery. A claimed issue without its credential stays
+                    // fenced and must be released by an operator explicitly.
+                    match crate::service::lifecycle::release_issue(conn, &issue.id, None, None) {
                         Ok(_) => {
                             let released = ReleasedBead {
                                 id: issue.id.clone(),
@@ -276,16 +260,6 @@ pub fn run_watchdog(conn: &Connection, config: WatchdogConfig) -> Result<Watchdo
                             eprintln!("Failed to release {}: {}", issue.id, e);
                         }
                     }
-                } else {
-                    // Dry-run mode - would have released
-                    let released = ReleasedBead {
-                        id: issue.id.clone(),
-                        assignee: assignee.clone(),
-                        hours_since_update,
-                        released_at: now.to_rfc3339(),
-                        reason: "[DRY-RUN] Would release".to_string(),
-                    };
-                    result.released_beads.push(released);
                 }
             } else {
                 // Lease is still valid but bead is stale (recommendation-only)

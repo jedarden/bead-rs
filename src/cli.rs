@@ -481,9 +481,9 @@ A bead is considered stuck if:
   - It has been in_progress for longer than the threshold (default: 4 hours)
   - The assigned worker process is no longer running
 
-The watchdog checks process liveness by searching for the assignee name in the
-process table. If the worker is dead, the bead is automatically released back to
-the ready frontier. All auto-releases are logged to .beads/watchdog-releases.jsonl.
+The watchdog uses claim age and lease state to find stale work. Claimed issues
+remain fenced, even with --force; an operator must use release --override-claim
+REASON --actor WHO to recover a claim whose credential is unavailable.
 
 This prevents starvation where a crashed or hung worker holds beads indefinitely.
 
@@ -1324,10 +1324,18 @@ The release command returns an in_progress issue to open and unassigned state.
 This is the proper way to stop working on an issue without closing it.
 For open assigned issues, use 'update --clear-assignee' instead.
 
+OPERATOR RECOVERY:
+  When a dead worker's claim credential is unavailable, pass
+  --override-claim REASON --actor WHO. The reason and actor are required,
+  recorded in a distinct claim_override event, and published in the change
+  feed. Never use the override from automation; automated claimants must
+  present their current --fencing-token.
+
 EXAMPLES:
   bead release bead-123abc456789def    # Release claimed issue
   bead release ID                       # Release by issue ID
   bead release ID --if-revision 4       # With revision guard
+  bead release ID --override-claim \"worker lost credential\" --actor admin
 
 SEMANTICS:
   - in_progress → open, unassigned (semantic release)
@@ -1365,6 +1373,15 @@ pub struct ReleaseOptions {
     /// Fencing token for lease validation (advanced usage)
     #[arg(long)]
     pub fencing_token: Option<i64>,
+
+    /// Operator recovery only: bypass a stale claim with an auditable reason.
+    /// Never use this option from automation.
+    #[arg(long = "override-claim", value_name = "REASON", requires = "actor")]
+    pub override_claim: Option<String>,
+
+    /// Identity of the operator authorizing --override-claim
+    #[arg(long, value_name = "WHO")]
+    pub actor: Option<String>,
 
     /// Dry run: show what would happen without making changes
     #[arg(long)]
@@ -3906,21 +3923,21 @@ pub struct RecurrenceHistoryOptions {
 /// Options for the watchdog command
 #[derive(Parser, Debug)]
 #[command(
-    about = "Monitor bead claim duration and auto-release stuck claims",
-    long_about = "Watchdog monitors in_progress beads and automatically releases those that appear stuck.
+    about = "Monitor bead claims for stale work",
+    long_about = "Watchdog monitors in_progress beads and reports claims that appear stuck.
 
 A bead is considered stuck if:
   - It has been in_progress for longer than the threshold (default: 4 hours)
-  - The assigned worker process is no longer running
+  - Its lease has expired, or --force requests reporting regardless of lease
 
 The watchdog checks process liveness by searching for the assignee name in the
 process table. If the worker is dead, the bead is automatically released back to
 the ready frontier. All auto-releases are logged to .beads/watchdog-releases.jsonl.
 
 EXAMPLES:
-  bead watchdog --dry-run                                 # Report what would happen
+  bead watchdog --dry-run                                 # Report stale claims
   bead watchdog --threshold 8h                            # Use 8-hour threshold
-  bead watchdog --threshold 2h --force                     # Release beads stale >2h
+  bead watchdog --threshold 2h --force                     # Report all stale claims
   bead watchdog --json                                     # Machine-readable output"
 )]
 pub struct WatchdogOptions {
@@ -3928,11 +3945,11 @@ pub struct WatchdogOptions {
     #[arg(long, default_value = "4h")]
     pub threshold: String,
 
-    /// Don't actually release beads, just report what would happen
+    /// Only report stale claims; never mutate
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Force release of stale beads even if assignee process appears alive
+    /// Include stale claims whose leases remain valid
     #[arg(long)]
     pub force: bool,
 

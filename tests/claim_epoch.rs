@@ -130,6 +130,96 @@ fn claimed_epochs(workspace: &Path, id: &str) -> Vec<i64> {
         .collect()
 }
 
+#[test]
+fn operator_release_override_requires_reason_and_publishes_a_distinct_event() {
+    let workspace = tempfile::tempdir().unwrap();
+    run(workspace.path(), ["init", "--prefix", "recovery"]);
+    let id = String::from_utf8(run(workspace.path(), ["create", "--title", "stuck claim"]).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    run(workspace.path(), ["resource", "add", &id, "--key", "gpu:0"]);
+    let epoch = claim(workspace.path(), "dead-worker", true)["claim_epoch"]
+        .as_i64()
+        .unwrap();
+    let before = held_state(workspace.path(), &id);
+    let events_before = published_event_count(workspace.path(), &id);
+
+    let ordinary = run_raw(workspace.path(), ["release", &id]);
+    assert_eq!(ordinary.status.code(), Some(4));
+    for args in [
+        vec!["release", &id, "--override-claim"],
+        vec!["release", &id, "--override-claim", "", "--actor", "admin"],
+        vec!["release", &id, "--override-claim", "stuck worker"],
+    ] {
+        assert_eq!(run_raw(workspace.path(), args).status.code(), Some(2));
+        assert_eq!(held_state(workspace.path(), &id), before);
+        assert_eq!(published_event_count(workspace.path(), &id), events_before);
+    }
+
+    run(
+        workspace.path(),
+        [
+            "release",
+            &id,
+            "--override-claim",
+            "dead worker lost claim credential",
+            "--actor",
+            "oncall-admin",
+        ],
+    );
+    let issue = shown_issue(workspace.path(), &id);
+    assert_eq!(issue["status"], "open");
+    assert_eq!(issue["assignee"], Value::Null);
+    let conn = rusqlite::Connection::open(workspace.path().join(".beads/beads.db")).unwrap();
+    let lock_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM resource_locks WHERE issue_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(lock_count, 0);
+    let events = published_events(workspace.path(), &id);
+    assert_eq!(events.len(), events_before + 2);
+    let override_event = &events[events_before];
+    assert_eq!(override_event["kind"], "claim_override");
+    assert_eq!(override_event["issue_id"], id);
+    assert_eq!(override_event["actor"], "oncall-admin");
+    assert_eq!(
+        override_event["detail"]["reason"],
+        "dead worker lost claim credential"
+    );
+    assert_eq!(override_event["detail"]["claim_epoch"], epoch);
+    assert_eq!(events[events_before + 1]["kind"], "released");
+
+    let history: Value =
+        serde_json::from_slice(&run(workspace.path(), ["history", &id, "--json"]).stdout).unwrap();
+    assert!(history
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| { event["kind"] == "claim_override" && event["actor"] == "oncall-admin" }));
+
+    let feed: Value = serde_json::from_slice(
+        &run(workspace.path(), ["changes", "--since", "0", "--json"]).stdout,
+    )
+    .unwrap();
+    let feed_override = feed["mutations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "claim_override")
+        .unwrap();
+    assert_eq!(feed_override["issue_id"], id);
+    assert_eq!(feed_override["actor"], "oncall-admin");
+    assert_eq!(feed_override["detail"]["claim_epoch"], epoch);
+    assert_eq!(
+        feed_override["detail"]["reason"],
+        "dead worker lost claim credential"
+    );
+}
+
 /// Run `bead` and hand back the raw result, for the cases where a non-zero
 /// exit *is* the assertion.
 fn run_raw<I, S>(workspace: &Path, args: I) -> Output

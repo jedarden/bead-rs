@@ -263,6 +263,12 @@ Exit codes are stable across every command:
 - **Revision guards.** `--if-revision N` on `update`, `release`, `close`, and
   `reopen` gives optimistic concurrency control; a stale revision fails with
   exit 4 rather than silently losing an update.
+- **Operator claim recovery.** If a dead worker still holds a claim and its
+  credential is unavailable, use `bead release ID --override-claim "reason"
+  --actor "operator name"`. This records a distinct `claim_override` event
+  with the actor, reason, issue, and overridden epoch in history and `changes`.
+  The override is for operator recovery only; automation must use its current
+  claim credential. Omitting the credential without the override conflicts.
 - **Inspect without reserving.** `bead list --ready` uses the same ordering as
   `claim` but takes nothing off the frontier.
 - **Change feed.** `bead changes --since <CURSOR>` lets a consumer catch up

@@ -2285,6 +2285,30 @@ fn cmd_update(opts: cli::UpdateOptions) -> Result<()> {
 }
 
 fn cmd_release(opts: cli::ReleaseOptions) -> Result<()> {
+    if opts
+        .override_claim
+        .as_ref()
+        .is_some_and(|reason| reason.trim().is_empty())
+    {
+        return Err(Error::cli_usage(
+            "--override-claim requires a non-empty recovery reason",
+        ));
+    }
+    if opts.override_claim.is_some()
+        && opts
+            .actor
+            .as_ref()
+            .is_some_and(|actor| actor.trim().is_empty())
+    {
+        return Err(Error::cli_usage(
+            "--actor requires a non-empty operator identity",
+        ));
+    }
+    if opts.dry_run && opts.override_claim.is_some() {
+        return Err(Error::cli_usage(
+            "--override-claim cannot be combined with --dry-run",
+        ));
+    }
     // Discover workspace
     let config = store::WorkspaceConfig::discover()?
         .ok_or_else(|| Error::workspace("No workspace found. Run `bead init` first."))?;
@@ -2305,7 +2329,14 @@ fn cmd_release(opts: cli::ReleaseOptions) -> Result<()> {
     }
 
     // Release the issue
-    let id = service::release_issue(&conn, &opts.id, opts.if_revision, opts.fencing_token)?;
+    let id = service::release_issue_with_override(
+        &conn,
+        &opts.id,
+        opts.if_revision,
+        opts.fencing_token,
+        opts.override_claim.as_deref(),
+        opts.actor.as_deref(),
+    )?;
 
     // Print only the ID on success
     println!("{}", id);
@@ -6257,7 +6288,7 @@ fn cmd_watchdog(opts: cli::WatchdogOptions) -> Result<()> {
             }
             println!();
             println!("These beads are stale but their workers are still running.");
-            println!("Use --force to release them anyway, or investigate the worker process.");
+            println!("Investigate the worker, or use release --override-claim with an operator reason and actor.");
         }
 
         if result.stale_beads.is_empty() {
