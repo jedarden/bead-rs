@@ -1439,8 +1439,9 @@ fn surviving_historical_lease_rows_never_brick_a_later_claim_epoch() {
         "the target's first tenure mints its first epoch"
     );
     // Tenure two: a leased claim whose lease expires beneath it. The row is
-    // backdated to the state time would have left, the watchdog recovers the
-    // issue the way it recovers a crashed worker's claim, and the row stays.
+    // backdated to the state time would have left. The watchdog reports the
+    // stale claim but cannot bypass its fence; an operator recovers it with a
+    // reason and identity, and the lease row stays.
     // The rotation itself routes through the shared harness, and the
     // returned pair still pins the exact epochs: the release fences with the
     // epoch the first tenure actually holds, and the reclaim mints the next
@@ -1457,19 +1458,35 @@ fn surviving_historical_lease_rows_never_brick_a_later_claim_epoch() {
     );
     let lapsed_at = lease_history_seeding::lapse_lease(workspace.path(), &target, expired_epoch, 2);
     run(workspace.path(), ["watchdog", "--threshold", "1h"]);
+    assert_eq!(
+        held_state(workspace.path(), &target).1,
+        "worker-two",
+        "the watchdog must not bypass an expired claim"
+    );
+    run(
+        workspace.path(),
+        [
+            "release",
+            &target,
+            "--override-claim",
+            "expired worker claim",
+            "--actor",
+            "lease-recovery-operator",
+        ],
+    );
     let recovered = unheld_state(workspace.path(), &target);
     assert_eq!(
         recovered.0, "open",
-        "the watchdog must hand the expired lease back to the frontier"
+        "operator recovery must hand the expired lease back to the frontier"
     );
     assert_eq!(
         recovered.1, None,
-        "the watchdog must clear the dead tenure's assignee"
+        "operator recovery must clear the dead tenure's assignee"
     );
     assert_eq!(
         shown_issue(workspace.path(), &target)["claim_epoch"].as_i64(),
         Some(expired_epoch),
-        "the watchdog leaves the high-water mark it inherited"
+        "operator recovery leaves the high-water mark it inherited"
     );
 
     // The seeded store, read back rather than assumed: exactly the two
