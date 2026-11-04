@@ -65,10 +65,9 @@ pub fn lease_rows(workspace: &Path, issue_id: &str) -> Vec<LeaseRow> {
 /// The row the lease wrote keeps its assignee and fencing token -- only its
 /// `expires_at` moves into the past, to the returned instant. The issue's
 /// `updated_at` moves with it, because expiry alone does not unassign the
-/// claim: the watchdog that recovers the issue decides staleness from
-/// `updated_at` and lease-liveness from the row, and both have to agree the
-/// tenure is dead for the store to reach the state a crashed worker's
-/// expired lease leaves behind -- released, with the row surviving.
+/// claim: the watchdog reports staleness from `updated_at` and lease-liveness
+/// from the row. An operator must then explicitly release the expired claim;
+/// the lease row survives.
 pub fn lapse_lease(workspace: &Path, issue_id: &str, fencing_token: i64, hours: i64) -> String {
     let lapsed_at = (chrono::Utc::now() - chrono::Duration::hours(hours))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);

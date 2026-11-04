@@ -280,8 +280,8 @@ fn registry() -> Vec<RegisteredCommand> {
         },
         RegisteredCommand {
             path: "bead watchdog",
-            class: Mutating,
-            reason: "a forced stale-claim recovery appends audited override and release events",
+            class: NonMutating,
+            reason: "fenced claims remain held; watchdog reports stale work for explicit operator recovery",
             invoke: |_| {
                 vec![
                     "watchdog".into(),

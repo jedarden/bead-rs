@@ -1346,8 +1346,8 @@ fn a_leased_claim_is_fenced_by_the_same_credential() {
 /// The historical-data arm of the fence. Lease rows are append-only, so a
 /// store that has seen leases carries rows no verb ever removes: a released
 /// lease's row survives with its expiry still in the future, an expired
-/// lease's row survives with a lapsed one (the watchdog hands the issue back
-/// the way it recovers a crashed worker, and the row stays), and other
+/// lease's row survives with a lapsed one (an operator releases the expired
+/// claim explicitly, and the row stays), and other
 /// issues keep live rows whose tokens number the same range as this issue's.
 /// None of that history may brick or collide with a later valid tenure: the
 /// claim that lands on top of the surviving rows mints a strictly greater
