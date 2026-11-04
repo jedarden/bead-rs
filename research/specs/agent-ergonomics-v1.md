@@ -1,6 +1,8 @@
 # Agent-ergonomic CLI surface v1
 
-Status: normative specification for plan R041.
+Status: normative specification for plan R041; sections 8 and 9 are the
+normative extension for plan R042 item 2 (targeted claim and positional
+issue IDs).
 
 This document records settled command ergonomics for native bead-rs. It is
 implementation authority for the R041 children and does not reopen their
@@ -156,7 +158,9 @@ advertise an additive `agent_ergonomics` object:
     "shortcuts": [
       "ready", "search", "list-all", "list-search", "list-count",
       "dependency-list", "bare-id", "history", "positional-labels"
-    ]
+    ],
+    "targeted_claim": true,
+    "positional_id": true
   }
 }
 ```
@@ -459,7 +463,98 @@ mutation; add and remove remain idempotent. A supplied `--fencing-token` is
 validated for the target issue, while omission remains unfenced as specified
 in section 3.
 
-## 8. Conformance scenarios
+## 8. Targeted claim
+
+### 8.1 Invocation and result
+
+`bead claim [ID]` accepts one optional positional issue ID. Without it the
+command is the unchanged frontier claim. With it, the command claims exactly
+that issue and nothing else, under the frontier's own eligibility rules: the
+issue must be open, unassigned, not manually blocked, have no unfinished
+`blocks` dependency edge, and need no resource key currently held by another
+in-progress issue. Selection, assignment, the claim-epoch credential, the
+lease, resource-lock acquisition, and the audit event happen in one IMMEDIATE
+transaction, exactly as in the frontier form.
+
+The targeted form takes the same `--assignee` (required), `--json`, `--why`,
+`--lease-ttl`, `--policy`, and `--single-claim` options with the same
+meanings as the frontier form. A successful targeted claim produces
+byte-identical stdout to the frontier claim of that issue, with one additive
+audit-detail member `"targeted": true` in the claim event. `--policy` does
+not change a targeted verdict: eligibility of a named issue is
+policy-independent, because policy only ranks candidates. The
+`--single-claim` guard runs exactly as in the frontier form, before
+eligibility, and can refuse the targeted form with
+`assignee_has_active_claim` in the same way.
+
+Combining a positional ID with `--renew-lease` or `--fencing-token` is a
+usage failure (exit 2) before any workspace access:
+
+```text
+claim ID claims new work and cannot be combined with --renew-lease or --fencing-token
+```
+
+### 8.2 Refusals
+
+A named issue outside the ready frontier is refused with exit 4, no mutation,
+and no output on stdout. The diagnostic is the command's ordinary stderr line
+and carries the reason code as its first token after the `bead: ` prefix, so
+the code is machine-parseable in text and `--json` modes alike:
+
+```text
+bead: <code>: <message>
+```
+
+The codes, conditions, and exact messages are:
+
+| Code | Condition | Message |
+| --- | --- | --- |
+| `not_open` | base status is not `open` | `issue '<ID>' is not open (status: <STATUS>)` |
+| `assigned` | an assignee is set | `issue '<ID>' is assigned to '<ASSIGNEE>'` |
+| `blocked` | `manual_blocked` is set, or an unfinished `blocks` edge exists | `issue '<ID>' is blocked by: <REASONS>` where `<REASONS>` is `manual block` and/or the unfinished blocker IDs, comma-space separated |
+| `excluded` | a declared resource key is held by another in-progress issue | `issue '<ID>' is excluded from the ready frontier by resource lock '<KEY>' held by '<HOLDER>'` |
+
+The checks run in the order listed; the first matching code wins. When a
+resource conflict applies, `<KEY>` is the first conflicting key in ascending
+key order and `<HOLDER>` is the issue holding it. A refusal commits no
+mutation, writes no audit event, and prints nothing on stdout in either
+output mode.
+
+An `ID` the store does not have exits 3 with `Issue <ID> not found`.
+
+## 9. Positional issue IDs
+
+Every leaf command whose single issue target arrives through a required
+`--id` option also accepts that ID as its first positional argument. The
+`--id` form keeps working and stays the documented spelling; the positional
+form names the same parameter and produces byte-identical results. The set
+of commands is enumerated from the CLI help at each revision; at this
+writing it is:
+
+```text
+why                       compare
+ref add                   ref remove               ref list
+data set                  data get                 data list     data remove
+recurrence create         recurrence show          recurrence delete
+recurrence materialize    recurrence history
+```
+
+Supplying both forms with different values is a usage failure (exit 2)
+before any workspace access:
+
+```text
+both --id and positional issue ID given and they differ: '--id <A>' vs '<B>'
+```
+
+Supplying both forms with the same value proceeds as if given once.
+
+A positional token is taken as the issue ID only when it passes the native
+issue-ID shape check (`<alphanumeric prefix>-<hex suffix>`). Any other
+first positional token leaves the command's existing parsing untouched, so
+commands that take other positional arguments and unknown tokens keep their
+current behavior, including their existing usage diagnostics.
+
+## 10. Conformance scenarios
 
 Implementation children must name these scenarios in their tests or
 conformance evidence. Each scenario uses a disposable native workspace and
@@ -534,8 +629,23 @@ where relevant.
     marker on every projection.
 29. **AE-CLOSE-RECORD-NEVER-CLOSED** — a never-closed issue projects three
     JSON nulls and prints no text `Closed:`/`Reason:` lines.
+30. **AE-TARGETED-CLAIM-SUCCESS** — `claim ID --assignee A` on a ready issue
+    commits the assignment with a claim epoch, produces the frontier claim's
+    stdout document for that issue, writes one claim audit event carrying
+    `targeted: true`, and a following frontier claim no longer returns it.
+31. **AE-TARGETED-CLAIM-REFUSALS** — `not_open`, `assigned`, `blocked`, and
+    `excluded` refusals each exit 4 with the exact diagnostic, mutate
+    nothing, write no audit event, and leave stdout empty; an unknown ID
+    exits 3 with `Issue <ID> not found`.
+32. **AE-TARGETED-CLAIM-CONCURRENCY** — in separate processes, two racing
+    `claim X` invocations produce exactly one success; `claim X` racing a
+    frontier `claim` never lets both name `X` as claimed.
+33. **AE-POSITIONAL-ID-EQUIVALENCE** — for every enumerated `--id` command
+    the positional form succeeds with byte-identical output to the `--id`
+    form; the two forms with different values exit 2 with the exact
+    conflict diagnostic; equal values proceed.
 
-## 9. Out of scope and future decision
+## 11. Out of scope and future decision
 
 R041 does not accept `update --title`, `update --description`, or
 `update --priority`. The umbrella's observed 44 such attempts and one direct
