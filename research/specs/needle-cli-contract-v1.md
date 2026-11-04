@@ -23,7 +23,7 @@ implementation.
 | List open | `list --json --status open --limit 999999 [--assignee VALUE]` | Exactly one JSON array of issue rows |
 | List stream extension | `list --jsonl --limit 999999` | One issue object per line; no bytes when empty |
 | Show | `show ID --json` | Exactly one JSON object for the issue |
-| Claim | `claim [--model M] [--harness H] [--harness-version V] --assignee A --json` | JSON object containing `bead_id`; selection and assignment are one atomic transaction |
+| Claim | `claim [ID] [--model M] [--harness H] [--harness-version V] --assignee A --json` | JSON object containing `bead_id`; selection and assignment are one atomic transaction |
 | Update | `update ID [--status S] [--assignee A] [--notes N]` | Mutation committed before success |
 | Reopen | `reopen ID` | Issue becomes open according to lifecycle rules |
 | Close | `close ID --reason TEXT` | Issue becomes finished and retains reason |
@@ -87,6 +87,16 @@ stderr and never corrupt the JSON document.
 - With no eligible work, return exit 0 and a JSON object without a nonempty
   `bead_id`.
 - Model and harness values are telemetry hints and do not change correctness.
+- With positional `ID`, claim only that issue if it is in the ready frontier.
+  The target check and assignment use the same IMMEDIATE transaction and
+  eligibility rules as an ordinary frontier claim. A successful target has
+  the same stdout document and credential as a frontier claim of that issue.
+  An unavailable target exits 4 without mutation; an unknown ID exits 3.
+  The refusal reason codes and diagnostics are defined in
+  [agent-ergonomics-v1.md](agent-ergonomics-v1.md), section 8.
+- Every single-issue command with a required `--id` also accepts the issue ID
+  positionally. The enumerated commands, conflict rule, and parsing boundary
+  are defined in [agent-ergonomics-v1.md](agent-ergonomics-v1.md), section 9.
 
 ## Claim credential environment
 
