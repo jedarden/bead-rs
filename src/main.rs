@@ -1689,6 +1689,39 @@ fn cmd_claim(opts: cli::ClaimOptions) -> Result<()> {
     let config = store::WorkspaceConfig::discover()?
         .ok_or_else(|| Error::workspace("No workspace found. Run `bead init` first."))?;
 
+    // Parse the scheduling policy before any claim transaction opens: the
+    // lease-flag guard below must refuse unsupported policy/lease
+    // combinations without taking the write lock, and an unknown --policy
+    // string should report the policy error rather than a lease refusal.
+    // Neither step touches the database.
+    let policy = SchedulingPolicy::from_string(&opts.policy)?;
+    let ready_sort = if matches!(policy, SchedulingPolicy::FifoV1) {
+        service::load_claim_ready_sort(&config.root.join(".beads"))?
+    } else {
+        service::ReadySort::Fifo
+    };
+
+    // On the untargeted ready frontier, lease flags are honored by the
+    // fifo-v1 path alone: the policy-scheduled frontier paths neither
+    // create leases nor renew them, so a requested TTL, renewal, or fencing
+    // token cannot be satisfied there. Silently dropping the request would
+    // assign work that answers a lease request with lease=null, and an
+    // ignored --renew-lease would mint a fresh assignment where only a
+    // renewal was asked for. Refuse before opening the claim transaction.
+    // A leased claim on a named issue (`bead claim ID --lease-ttl SECONDS`)
+    // works under every policy.
+    if opts.id.is_none()
+        && !matches!(policy, SchedulingPolicy::FifoV1)
+        && (opts.lease_ttl.is_some() || opts.renew_lease || opts.fencing_token.is_some())
+    {
+        return Err(Error::cli_usage(format!(
+            "claim --policy {} does not support --lease-ttl, --renew-lease, or --fencing-token \
+             on the ready frontier: that path creates no leases and renews none; use \
+             --policy fifo-v1 or claim a named issue by ID",
+            policy.as_str()
+        )));
+    }
+
     // Open database connection
     let db_path = config.database_path();
     let conn = store::open_configured_connection(&db_path)
@@ -1698,14 +1731,6 @@ fn cmd_claim(opts: cli::ClaimOptions) -> Result<()> {
     // wait on a deferred read-to-write upgrade, even with busy_timeout set.
     let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
         .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to start transaction: {}", e)))?;
-
-    // Parse scheduling policy
-    let policy = SchedulingPolicy::from_string(&opts.policy)?;
-    let ready_sort = if matches!(policy, SchedulingPolicy::FifoV1) {
-        service::load_claim_ready_sort(&config.root.join(".beads"))?
-    } else {
-        service::ReadySort::Fifo
-    };
 
     // Snapshot eligibility before the claim so the --why trace explains the
     // decision as it was made (read-only; the claim below is the only
