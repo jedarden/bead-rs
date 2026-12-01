@@ -248,6 +248,11 @@ Exit codes are stable across every command:
   cannot mutate work that has since been reassigned. Lease rows are retained
   per claim epoch; release and close leave the audit history intact, and a
   later leased claim appends a new row. The highest token is the latest epoch.
+  On the ready frontier, lease flags (`--lease-ttl`, `--renew-lease`,
+  `--fencing-token`) are supported by the `fifo-v1` policy only — any other
+  `--policy` refuses them with exit code 2 rather than silently dropping the
+  request. A leased claim on a named issue (`bead claim ID --lease-ttl
+  SECONDS`) works under every policy.
 - **Single-claim guard.** `bead claim --single-claim` refuses the claim when
   the assignee already holds an `in_progress` issue in the workspace, failing
   with exit 4 and reason code `assignee_has_active_claim` naming the blocking
