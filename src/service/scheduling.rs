@@ -646,11 +646,11 @@ fn rank_by_impact_policy(
         ));
     }
 
-    // Sort by priority, then by impact score
+    // Keep priority bands first; within a band, larger impact ranks earlier.
     candidate_scores.sort_by_key(|(id, priority, impact, created_at, downstream)| {
         (
             *priority,
-            (*impact as i64),
+            std::cmp::Reverse(*impact as i64),
             created_at.clone(),
             *downstream,
             id.clone(),
@@ -703,6 +703,68 @@ fn rank_by_rotation_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn impact_ranks_prerequisite_before_independent_in_either_creation_order() {
+        for independent_first in [true, false] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE issues (
+                    id TEXT PRIMARY KEY,
+                    priority INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    base_status TEXT NOT NULL
+                );
+                CREATE TABLE dependencies (
+                    blocker_issue_id TEXT NOT NULL,
+                    blocked_issue_id TEXT NOT NULL,
+                    kind TEXT NOT NULL
+                );
+                CREATE TABLE scheduling_metrics (
+                    issue_id TEXT PRIMARY KEY,
+                    downstream_reach INTEGER,
+                    critical_path_reduction INTEGER,
+                    immediate_unlock_count INTEGER,
+                    graph_revision INTEGER,
+                    computed_at TEXT
+                );",
+            )
+            .unwrap();
+
+            let creation_order = if independent_first {
+                ["independent", "prerequisite", "dependent"]
+            } else {
+                ["prerequisite", "independent", "dependent"]
+            };
+            for (index, id) in creation_order.into_iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO issues (id, priority, created_at, base_status)
+                     VALUES (?1, 2, ?2, 'open')",
+                    rusqlite::params![id, format!("2026-12-01T00:00:0{index}Z")],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO dependencies (blocker_issue_id, blocked_issue_id, kind)
+                 VALUES ('prerequisite', 'dependent', 'blocks')",
+                [],
+            )
+            .unwrap();
+
+            let candidates = vec!["independent".to_string(), "prerequisite".to_string()];
+            let policy = SchedulingPolicy::ImpactV1 { impact_weight: 1.0 };
+            let ranked = rank_candidates(&conn, candidates.clone(), &policy, 0).unwrap();
+            assert_eq!(ranked, ["prerequisite", "independent"]);
+
+            conn.execute(
+                "UPDATE issues SET priority = 1 WHERE id = 'independent'",
+                [],
+            )
+            .unwrap();
+            let ranked = rank_candidates(&conn, candidates, &policy, 0).unwrap();
+            assert_eq!(ranked, ["independent", "prerequisite"]);
+        }
+    }
 
     #[test]
     fn test_attempt_tier_conversion() {
