@@ -277,7 +277,10 @@ Exit codes are stable across every command:
 - **Inspect without reserving.** `bead list --ready` uses the same ordering as
   `claim` but takes nothing off the frontier.
 - **Change feed.** `bead changes --since <CURSOR>` lets a consumer catch up
-  incrementally instead of rescanning.
+  incrementally instead of rescanning. Pass `--strict` to apply the strict
+  cursor contract: a cursor ahead of the event stream is refused and asks
+  for resynchronization instead of reading as caught up, and negative
+  sequences are rejected (they always are, strict or not).
 
 ## Interoperability
 

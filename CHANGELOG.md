@@ -19,6 +19,14 @@ All notable changes to bead-rs are documented in this file.
   publication failed" on every mutating command including `manifest commit`,
   `redact`, and `resolve` (previously exit 1); transient database-busy moved
   from 6 to the operational-failure 1 so 6 never lies about a commit.
+- Change feed: versioned strict cursor contract (`CursorContract`,
+  `get_changes_since_with_contract`, `validate_cursor_with_contract`, and
+  `bead changes --strict`). A cursor ahead of the event stream previously
+  read as caught up with a negative available count (105 against a
+  five-event stream advertised -100); it now requests resynchronization
+  under V2 while the default contract keeps accepting it for existing
+  clients, `total_available` is clamped at zero under both, and negative
+  sequences are rejected under both.
 
 Publication and lab/codinghome installation remain gated on exact-source,
 candidate and fleet evidence. This entry is not a release receipt. Historical
