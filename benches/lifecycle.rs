@@ -70,6 +70,15 @@ pub struct GeneratedDataset {
     pub expected_ready_frontier: usize,
 }
 
+/// What one latency sample measures. Every `latencies.push` site records
+/// `claim_start.elapsed()` after `claim_issue` returns but before
+/// `tx.commit()`, so the sample covers transaction begin plus the claim
+/// statement work and stops short of the commit. Published with the
+/// percentiles so a reader never mistakes the numbers for full-claim
+/// latency.
+pub const LATENCY_MEASUREMENT_BOUNDARY: &str =
+    "claim start through claim_issue return; commit excluded";
+
 /// Performance metrics collected during benchmark run
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerformanceMetrics {
@@ -94,6 +103,17 @@ pub struct PerformanceMetrics {
     pub p95_latency_us: u64,
     pub p99_latency_us: u64,
     pub max_latency_us: u64,
+
+    // How many latency samples the percentiles above were computed from.
+    // Zero identifies an empty run, where the percentile fields carry no
+    // measurement — without a count, an empty run is indistinguishable
+    // from a run whose samples were all genuinely zero.
+    #[serde(default)]
+    pub latency_sample_count: usize,
+
+    // Measurement boundary of one sample (see LATENCY_MEASUREMENT_BOUNDARY).
+    #[serde(default)]
+    pub latency_measurement: String,
 
     // Database metrics
     pub total_transaction_duration_ms: u64,
@@ -521,6 +541,11 @@ impl GeneratedDataset {
 
 impl BenchmarkReport {
     /// Generate a comprehensive benchmark report
+    ///
+    /// Finalizes the latency samples on its own copy of `metrics` so every
+    /// serialized report carries computed percentiles — the raw
+    /// `PerformanceMetrics` handed in by a workload still has its samples in
+    /// collection order and its percentile fields untouched.
     pub fn generate(
         config: &BenchmarkConfig,
         dataset: &GeneratedDataset,
@@ -532,6 +557,9 @@ impl BenchmarkReport {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
+
+        let mut metrics = metrics.clone();
+        metrics.calculate_percentiles();
 
         BenchmarkReport {
             schema_version: "benchmark-v1".to_string(),
@@ -1079,6 +1107,8 @@ impl Default for PerformanceMetrics {
             p95_latency_us: 0,
             p99_latency_us: 0,
             max_latency_us: 0,
+            latency_sample_count: 0,
+            latency_measurement: LATENCY_MEASUREMENT_BOUNDARY.to_string(),
             total_transaction_duration_ms: 0,
             shortlist_size: 0,
             full_scan_fallbacks: 0,
@@ -1094,8 +1124,16 @@ impl Default for PerformanceMetrics {
 }
 
 impl PerformanceMetrics {
-    /// Calculate latency percentiles from collected samples
+    /// Calculate latency percentiles from collected samples.
+    ///
+    /// Must run before a report is serialized (see `BenchmarkReport::generate`,
+    /// which finalizes its own copy of the metrics). The sample count is
+    /// recorded even for an empty sample set, so a serialized `0` in every
+    /// percentile field is attributable: `latency_sample_count == 0` means
+    /// nothing was measured, not that latency was zero.
     pub fn calculate_percentiles(&mut self) {
+        self.latency_sample_count = self.latencies.len();
+
         if self.latencies.is_empty() {
             return;
         }
@@ -1114,6 +1152,7 @@ impl PerformanceMetrics {
     }
 }
 
+#[cfg(not(test))]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
@@ -1242,4 +1281,109 @@ fn main() -> Result<()> {
     println!("Resource Limited: {}", report.resource_limited);
 
     Ok(())
+}
+
+/// `cargo test --bench lifecycle` executes this binary directly with
+/// `--cfg test` and no arguments (`harness = false`), so the bench is its own
+/// test runner here. Plain `cargo test` builds the bench but does not run it.
+#[cfg(test)]
+fn main() -> Result<()> {
+    self_tests::percentiles_published_from_fixed_samples();
+    println!("ok 1 - percentiles published from fixed samples");
+    self_tests::empty_run_identifiable_by_sample_count();
+    println!("ok 2 - empty run identifiable by sample count");
+    self_tests::measurement_boundary_labeled();
+    println!("ok 3 - measurement boundary labeled");
+
+    println!("lifecycle self-tests: 3 passed, 0 failed");
+    Ok(())
+}
+
+#[cfg(test)]
+mod self_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Metrics with 100 fixed samples of 1µs..=100µs. Sorted, the nearest-rank
+    /// indexing used by `calculate_percentiles` yields p50 = latencies[50] =
+    /// 51µs, p95 = latencies[95] = 96µs, p99 = latencies[99] = 100µs,
+    /// max = 100µs.
+    fn fixed_metrics() -> PerformanceMetrics {
+        let mut metrics = PerformanceMetrics::default();
+        for micros in 1..=100u64 {
+            metrics.latencies.push(Duration::from_micros(micros));
+        }
+        metrics
+    }
+
+    fn empty_dataset() -> GeneratedDataset {
+        GeneratedDataset {
+            issues: Vec::new(),
+            dependencies: Vec::new(),
+            dataset_family: DatasetFamily::Independent,
+            total_beads: 0,
+            expected_ready_frontier: 0,
+        }
+    }
+
+    /// Serialize a report the way `run_benchmark` does, from raw (unfinalized)
+    /// metrics, so the assertions check the published JSON, not a hand-built
+    /// struct.
+    fn serialized_report(metrics: &PerformanceMetrics) -> serde_json::Value {
+        let config = BenchmarkConfig::new(100, 1);
+        let report = BenchmarkReport::generate(&config, &empty_dataset(), metrics, false);
+        serde_json::to_value(&report).expect("report must serialize")
+    }
+
+    pub fn percentiles_published_from_fixed_samples() {
+        let value = serialized_report(&fixed_metrics());
+        assert_eq!(
+            value["metrics"]["p50_latency_us"],
+            json!(51),
+            "serialized p50 must come from the fixed samples"
+        );
+        assert_eq!(
+            value["metrics"]["p95_latency_us"],
+            json!(96),
+            "serialized p95 must come from the fixed samples"
+        );
+        assert_eq!(
+            value["metrics"]["p99_latency_us"],
+            json!(100),
+            "serialized p99 must come from the fixed samples"
+        );
+        assert_eq!(
+            value["metrics"]["max_latency_us"],
+            json!(100),
+            "serialized max must come from the fixed samples"
+        );
+        assert_eq!(
+            value["metrics"]["latency_sample_count"],
+            json!(100),
+            "sample count must be published alongside the percentiles"
+        );
+    }
+
+    pub fn empty_run_identifiable_by_sample_count() {
+        let value = serialized_report(&PerformanceMetrics::default());
+        assert_eq!(
+            value["metrics"]["latency_sample_count"],
+            json!(0),
+            "an empty run must publish a zero sample count"
+        );
+        assert_eq!(value["metrics"]["p50_latency_us"], json!(0));
+        assert_eq!(value["metrics"]["p95_latency_us"], json!(0));
+        assert_eq!(value["metrics"]["p99_latency_us"], json!(0));
+        // The count is the discriminator: without it these zeros would be
+        // indistinguishable from a run that measured real zero-latency claims.
+    }
+
+    pub fn measurement_boundary_labeled() {
+        let value = serialized_report(&PerformanceMetrics::default());
+        assert_eq!(
+            value["metrics"]["latency_measurement"],
+            json!(LATENCY_MEASUREMENT_BOUNDARY),
+            "published percentiles must label what a sample measures"
+        );
+    }
 }
