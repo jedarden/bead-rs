@@ -5232,7 +5232,12 @@ fn cmd_delete_view(conn: &rusqlite::Connection, view_name: &str) -> Result<()> {
 
 fn cmd_execute_view(conn: &rusqlite::Connection, view_name: &str, output_json: bool) -> Result<()> {
     let view = service::get_view(conn, view_name)?;
-    let query = service::parse_query(&view.query_json)?;
+    let query = service::parse_query(&view.query_json).map_err(|e| {
+        Error::validation(format!(
+            "Saved view '{}' has an invalid stored query: {}",
+            view_name, e
+        ))
+    })?;
 
     // Execute query
     let issues = service::execute_query(conn, &query)?;

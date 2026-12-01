@@ -400,3 +400,92 @@ fn test_query_file_input() {
         .success()
         .stdout(predicates::str::contains("File Test Task"));
 }
+
+#[test]
+#[serial]
+fn test_query_numeric_contains_rejected_with_usage_error() {
+    let temp = tempfile::tempdir().unwrap();
+    std::env::set_current_dir(temp.path()).unwrap();
+
+    // Initialize workspace
+    Command::cargo_bin("bead")
+        .unwrap()
+        .args(["init", "--skip-foreign-workspace", "--prefix", "test"])
+        .assert()
+        .success();
+
+    // Create two P2 issues so the old behavior (contains silently compiling to
+    // a wrong comparison) had rows to hide behind
+    Command::cargo_bin("bead")
+        .unwrap()
+        .args(["create", "--title", "P2 Task One", "--priority", "2"])
+        .assert()
+        .success();
+
+    Command::cargo_bin("bead")
+        .unwrap()
+        .args(["create", "--title", "P2 Task Two", "--priority", "2"])
+        .assert()
+        .success();
+
+    // Asking whether priority contains 2 must fail with a field-specific
+    // usage error, not return rows or an empty success
+    let query_json = r#"{
+        "version": "v1",
+        "predicates": [
+            {"field": "priority", "operator": "contains", "value": 2}
+        ],
+        "sort": []
+    }"#;
+
+    Command::cargo_bin("bead")
+        .unwrap()
+        .args(["query", "--json", query_json])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("priority"))
+        .stderr(predicates::str::contains("contains"))
+        .stderr(predicates::str::contains("predicate[0]"));
+}
+
+#[test]
+#[serial]
+fn test_query_integer_comparison_still_works() {
+    let temp = tempfile::tempdir().unwrap();
+    std::env::set_current_dir(temp.path()).unwrap();
+
+    // Initialize workspace
+    Command::cargo_bin("bead")
+        .unwrap()
+        .args(["init", "--skip-foreign-workspace", "--prefix", "test"])
+        .assert()
+        .success();
+
+    Command::cargo_bin("bead")
+        .unwrap()
+        .args(["create", "--title", "P2 Task", "--priority", "2"])
+        .assert()
+        .success();
+
+    Command::cargo_bin("bead")
+        .unwrap()
+        .args(["create", "--title", "P4 Task", "--priority", "4"])
+        .assert()
+        .success();
+
+    let query_json = r#"{
+        "version": "v1",
+        "predicates": [
+            {"field": "priority", "operator": "equals", "value": 2}
+        ],
+        "sort": []
+    }"#;
+
+    Command::cargo_bin("bead")
+        .unwrap()
+        .args(["query", "--json", query_json])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("P2 Task"))
+        .stdout(predicates::str::contains("P4 Task").not());
+}
