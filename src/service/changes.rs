@@ -166,47 +166,48 @@ pub fn get_snapshot_identity(conn: &rusqlite::Connection) -> Result<SnapshotIden
 /// This returns all mutation records that occurred after the given cursor.
 /// If gaps are detected in the sequence, has_gaps will be true and consumers
 /// should resynchronize from a full checkpoint.
+///
+/// The advertised snapshot identity, the gap counts and the event rows are all
+/// read inside one short SQLite read transaction, so a writer appending events
+/// during the read can never make the emitted rows disagree with the
+/// advertised watermark: every emitted sequence is at or below
+/// `snapshot.max_sequence`. The transaction is dropped before the returned
+/// batch is decoded, so a slow consumer cannot keep the read snapshot (and the
+/// old WAL pages it pins) alive.
+///
+/// `conn` must not have a transaction open; this function opens its own.
 pub fn get_changes_since(
     conn: &rusqlite::Connection,
     cursor: &Cursor,
 ) -> Result<ChangeFeed, Error> {
-    let snapshot = get_snapshot_identity(conn)?;
+    // One deferred read transaction pins a single snapshot of the database for
+    // every read below. Previously the metadata, the gap counts and the event
+    // rows each observed a fresh snapshot, so an interleaved writer could make
+    // the returned batch disagree with the advertised watermark.
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to begin read transaction: {}", e)))?;
 
-    // Check for gaps in the sequence
-    let has_gaps = detect_gaps(conn, cursor.sequence)?;
+    let snapshot = get_snapshot_identity(&tx)?;
+    let watermark = snapshot.max_sequence;
+
+    // Check for gaps in the sequence against the advertised watermark
+    let has_gaps = detect_gaps_within(&tx, cursor.sequence, watermark)?;
 
     // Get total count of available events
-    let total_available = snapshot.max_sequence - cursor.sequence;
+    let total_available = watermark - cursor.sequence;
 
-    // Query events after the cursor position
-    let mut stmt = conn
-        .prepare(
-            "SELECT sequence, issue_id, kind, actor, time, detail
-             FROM events
-             WHERE sequence > ?1
-             ORDER BY sequence ASC",
-        )
-        .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to prepare query: {}", e)))?;
+    // Fetch raw rows capped at the advertised watermark: every emitted
+    // sequence is at or below it by construction, even if rows above it are
+    // already committed inside this snapshot.
+    let raw_rows = read_event_rows_capped(&tx, cursor.sequence, watermark)?;
 
-    let mutations = stmt
-        .query_map([cursor.sequence], |row| {
-            Ok(MutationRecord {
-                sequence: row.get(0)?,
-                issue_id: row.get(1)?,
-                kind: row.get(2)?,
-                actor: row.get(3)?,
-                time: row.get(4)?,
-                detail: serde_json::from_str(&row.get::<_, String>(5)?).map_err(|e| {
-                    rusqlite::Error::ToSqlConversionFailure(
-                        format!("Invalid JSON in event detail: {}", e).into(),
-                    )
-                })?,
-            })
-        })
-        .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to query events: {}", e)))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to collect events: {}", e)))?;
+    // End the read transaction before decoding: decoding cost scales with the
+    // batch, and keeping the transaction short lets WAL checkpointing advance
+    // while the consumer processes the returned records.
+    drop(tx);
 
+    let mutations = decode_event_rows(raw_rows)?;
     let returned_count = mutations.len();
 
     Ok(ChangeFeed {
@@ -216,6 +217,81 @@ pub fn get_changes_since(
         returned_count,
         mutations,
     })
+}
+
+/// Raw event row fetched inside the read snapshot
+///
+/// `detail` is kept as JSON text so it is decoded after the read transaction
+/// has been dropped.
+struct RawEventRow {
+    sequence: i64,
+    issue_id: Option<String>,
+    kind: String,
+    actor: Option<String>,
+    time: String,
+    detail: String,
+}
+
+/// Fetch the raw event rows in `(cursor_sequence, watermark]`
+///
+/// Runs inside the caller's read snapshot; the upper bound caps the batch at
+/// the snapshot's advertised watermark.
+fn read_event_rows_capped(
+    conn: &rusqlite::Connection,
+    cursor_sequence: i64,
+    watermark: i64,
+) -> Result<Vec<RawEventRow>, Error> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT sequence, issue_id, kind, actor, time, detail
+             FROM events
+             WHERE sequence > ?1 AND sequence <= ?2
+             ORDER BY sequence ASC",
+        )
+        .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to prepare query: {}", e)))?;
+
+    let rows = stmt
+        .query_map([cursor_sequence, watermark], |row| {
+            Ok(RawEventRow {
+                sequence: row.get(0)?,
+                issue_id: row.get(1)?,
+                kind: row.get(2)?,
+                actor: row.get(3)?,
+                time: row.get(4)?,
+                detail: row.get(5)?,
+            })
+        })
+        .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to query events: {}", e)))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to collect events: {}", e)))?;
+
+    Ok(rows)
+}
+
+/// Decode raw event rows into public mutation records
+///
+/// Runs after the read transaction has been dropped, so JSON decoding cost
+/// does not extend the pinned snapshot.
+fn decode_event_rows(rows: Vec<RawEventRow>) -> Result<Vec<MutationRecord>, Error> {
+    rows.into_iter()
+        .map(|row| {
+            let detail = serde_json::from_str(&row.detail).map_err(|e| {
+                Error::Internal(anyhow::anyhow!(
+                    "Invalid JSON in event detail at sequence {}: {}",
+                    row.sequence,
+                    e
+                ))
+            })?;
+            Ok(MutationRecord {
+                sequence: row.sequence,
+                issue_id: row.issue_id,
+                kind: row.kind,
+                actor: row.actor,
+                time: row.time,
+                detail,
+            })
+        })
+        .collect()
 }
 
 /// Detect gaps in the event sequence
@@ -229,16 +305,29 @@ fn detect_gaps(conn: &rusqlite::Connection, cursor_sequence: i64) -> Result<bool
         })
         .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to query max sequence: {}", e)))?;
 
-    if cursor_sequence >= max_sequence {
+    detect_gaps_within(conn, cursor_sequence, max_sequence)
+}
+
+/// Detect gaps between `cursor_sequence` and `watermark`
+///
+/// The upper bound is supplied by the caller so the count always describes the
+/// same snapshot that produced the watermark; reading a fresh MAX(sequence)
+/// here would let an interleaved writer change the answer mid-read.
+fn detect_gaps_within(
+    conn: &rusqlite::Connection,
+    cursor_sequence: i64,
+    watermark: i64,
+) -> Result<bool, Error> {
+    if cursor_sequence >= watermark {
         return Ok(false);
     }
 
     // Check if we have all expected sequence numbers
-    let expected_count = max_sequence - cursor_sequence;
+    let expected_count = watermark - cursor_sequence;
     let actual_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM events WHERE sequence > ?1",
-            [cursor_sequence],
+            "SELECT COUNT(*) FROM events WHERE sequence > ?1 AND sequence <= ?2",
+            [cursor_sequence, watermark],
             |row| row.get(0),
         )
         .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to count events: {}", e)))?;
@@ -353,5 +442,206 @@ mod tests {
     fn test_cursor_invalid_format() {
         assert!(Cursor::from_string("invalid").is_err());
         assert!(Cursor::from_string("").is_err());
+    }
+
+    mod feed {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        /// In-memory store with the real schema and one workspace row
+        fn test_conn() -> rusqlite::Connection {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            crate::store::migrations::apply_migrations(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO workspace (id, uuid, prefix, layout_version, created_at)
+                 VALUES (1, 'test-uuid', 'bd', 1, '2026-12-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn
+        }
+
+        fn insert_event(conn: &rusqlite::Connection, sequence: i64) {
+            conn.execute(
+                "INSERT INTO events (sequence, kind, actor, time, detail)
+                 VALUES (?1, 'updated', 'test-actor', '2026-12-01T00:00:00Z', '{\"n\":1}')",
+                [sequence],
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn get_changes_since_returns_rows_matching_the_advertised_watermark() {
+            let conn = test_conn();
+            for seq in 1..=5 {
+                insert_event(&conn, seq);
+            }
+
+            let feed = get_changes_since(&conn, &Cursor::at_sequence(2)).unwrap();
+            assert_eq!(feed.snapshot.max_sequence, 5);
+            assert_eq!(feed.total_available, 3);
+            assert_eq!(feed.returned_count, 3);
+            let sequences: Vec<i64> = feed.mutations.iter().map(|m| m.sequence).collect();
+            assert_eq!(sequences, vec![3, 4, 5]);
+            assert!(!feed.has_gaps);
+        }
+
+        #[test]
+        fn rows_above_the_advertised_watermark_are_never_emitted() {
+            // Deterministic model of the interleaving the pinned snapshot
+            // removes: the watermark was read first, then a writer appended
+            // sequences 4 and 5 before the rows were fetched. Whatever the
+            // watermark is when the rows are read, nothing above it may be
+            // emitted.
+            let conn = test_conn();
+            for seq in 1..=5 {
+                insert_event(&conn, seq);
+            }
+
+            let watermark = 3;
+            assert!(!detect_gaps_within(&conn, 0, watermark).unwrap());
+
+            let raw_rows = read_event_rows_capped(&conn, 0, watermark).unwrap();
+            let mutations = decode_event_rows(raw_rows).unwrap();
+            let sequences: Vec<i64> = mutations.iter().map(|m| m.sequence).collect();
+            assert_eq!(sequences, vec![1, 2, 3]);
+            assert!(sequences.iter().all(|s| *s <= watermark));
+        }
+
+        #[test]
+        fn get_changes_since_flags_real_gaps_and_stays_within_the_watermark() {
+            let conn = test_conn();
+            for seq in 1..=5 {
+                insert_event(&conn, seq);
+            }
+            conn.execute("DELETE FROM events WHERE sequence = 3", [])
+                .unwrap();
+
+            let feed = get_changes_since(&conn, &Cursor::at_sequence(0)).unwrap();
+            assert!(feed.has_gaps);
+            assert_eq!(feed.snapshot.max_sequence, 5);
+            assert_eq!(feed.total_available, 5);
+            assert_eq!(feed.returned_count, 4);
+            let sequences: Vec<i64> = feed.mutations.iter().map(|m| m.sequence).collect();
+            assert_eq!(sequences, vec![1, 2, 4, 5]);
+            assert!(
+                sequences.iter().all(|s| *s <= feed.snapshot.max_sequence),
+                "emitted sequences must stay at or below the advertised watermark"
+            );
+        }
+
+        #[test]
+        fn get_changes_since_at_or_above_the_watermark_is_empty() {
+            let conn = test_conn();
+            for seq in 1..=3 {
+                insert_event(&conn, seq);
+            }
+
+            let feed = get_changes_since(&conn, &Cursor::at_sequence(3)).unwrap();
+            assert_eq!(feed.returned_count, 0);
+            assert_eq!(feed.total_available, 0);
+            assert_eq!(feed.mutations.len(), 0);
+            assert!(!feed.has_gaps);
+        }
+
+        #[test]
+        fn get_changes_since_on_empty_workspace_is_empty() {
+            let conn = test_conn();
+            let feed = get_changes_since(&conn, &Cursor::at_beginning()).unwrap();
+            assert_eq!(feed.snapshot.max_sequence, 0);
+            assert_eq!(feed.returned_count, 0);
+            assert_eq!(feed.total_available, 0);
+            assert!(!feed.has_gaps);
+        }
+
+        /// Sets the shared writer-done flag on drop, including during panic
+        /// unwinding, so the reader loop below can never spin forever on a
+        /// failed writer thread.
+        struct WriterDone(Arc<AtomicBool>);
+
+        impl Drop for WriterDone {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        /// Acceptance check: with a writer appending events during the read,
+        /// every emitted sequence is at or below the advertised watermark, and
+        /// a gap-free store never reports gaps.
+        #[test]
+        fn concurrent_writer_keeps_emitted_sequences_within_the_watermark() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let db_path = dir.path().join("beads.db");
+
+            let writer = rusqlite::Connection::open(&db_path).unwrap();
+            writer.busy_timeout(Duration::from_secs(5)).unwrap();
+            let journal_mode: String = writer
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(journal_mode, "wal", "the concurrency test needs WAL mode");
+            crate::store::migrations::apply_migrations(&writer).unwrap();
+            writer
+                .execute(
+                    "INSERT INTO workspace (id, uuid, prefix, layout_version, created_at)
+                     VALUES (1, 'test-uuid', 'bd', 1, '2026-12-01T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+
+            let reader = rusqlite::Connection::open(&db_path).unwrap();
+            reader.busy_timeout(Duration::from_secs(5)).unwrap();
+
+            for seq in 1..=3 {
+                insert_event(&writer, seq);
+            }
+
+            let done = Arc::new(AtomicBool::new(false));
+            let handle = {
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    let _done_on_any_exit = WriterDone(done);
+                    for seq in 4..=203 {
+                        insert_event(&writer, seq);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            };
+
+            let mut reads = 0usize;
+            let mut cursor = Cursor::at_sequence(0);
+            while !done.load(Ordering::Acquire) && reads < 20_000 {
+                let feed = get_changes_since(&reader, &cursor).unwrap();
+                for mutation in &feed.mutations {
+                    assert!(
+                        mutation.sequence <= feed.snapshot.max_sequence,
+                        "emitted sequence {} above advertised watermark {}",
+                        mutation.sequence,
+                        feed.snapshot.max_sequence
+                    );
+                }
+                assert!(
+                    !feed.has_gaps,
+                    "no deletions happen during this test, so gaps must never be reported"
+                );
+                cursor = Cursor::at_sequence(feed.snapshot.max_sequence);
+                reads += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            handle.join().unwrap();
+            assert!(reads > 0, "the reader must have read while the writer ran");
+
+            // After the writer finished, one read must cover the whole batch:
+            // no events lost, no phantom gaps, counts consistent with the
+            // advertised watermark.
+            let feed = get_changes_since(&reader, &Cursor::at_sequence(0)).unwrap();
+            assert_eq!(feed.snapshot.max_sequence, 203);
+            assert_eq!(feed.total_available, 203);
+            assert_eq!(feed.returned_count, 203);
+            assert!(!feed.has_gaps);
+            let sequences: Vec<i64> = feed.mutations.iter().map(|m| m.sequence).collect();
+            assert_eq!(sequences, (1..=203).collect::<Vec<i64>>());
+        }
     }
 }
