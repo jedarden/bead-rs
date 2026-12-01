@@ -18,7 +18,7 @@ use crate::store::WorkspaceConfig;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 /// The only manifest version this implementation accepts.
@@ -144,7 +144,24 @@ pub struct ManifestReport {
     pub semantic_changes: usize,
     pub workspace_sequence: i64,
     pub results: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_frontier: Option<ReadyFrontierDelta>,
 }
+
+/// A bounded display of the complete before/after ready-frontier change.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReadyFrontierDelta {
+    pub before_count: usize,
+    pub after_count: usize,
+    pub newly_ready_count: usize,
+    pub no_longer_ready_count: usize,
+    pub newly_ready: Vec<String>,
+    pub no_longer_ready: Vec<String>,
+    pub newly_ready_omitted: usize,
+    pub no_longer_ready_omitted: usize,
+}
+
+const FRONTIER_DELTA_LIMIT: usize = 20;
 
 /// Read and parse a manifest file, applying document validation only.
 ///
@@ -798,6 +815,87 @@ fn read_sequence(conn: &Connection) -> Result<i64> {
     )
 }
 
+/// Snapshot the worker-visible frontier with one lease clock for both sides
+/// of the preview. The predicate matches `list --ready`, without its limit,
+/// ordering, or starvation diagnostic side effects.
+fn ready_frontier_ids(conn: &Connection, now: &str) -> Result<BTreeSet<String>> {
+    let mut statement = conn.prepare(
+        "SELECT id FROM issues
+         WHERE base_status = 'open'
+           AND (manual_blocked IS NULL OR manual_blocked = 0)
+           AND assignee IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM dependencies
+               WHERE blocked_issue_id = issues.id AND kind = 'blocks'
+                 AND blocker_issue_id IN (SELECT id FROM issues WHERE base_status != 'closed')
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM issue_resource_keys candidate_key
+               JOIN resource_locks held_lock ON held_lock.resource_key = candidate_key.resource_key
+               WHERE candidate_key.issue_id = issues.id
+                 AND held_lock.issue_id != issues.id
+                 AND (held_lock.lease_fencing_token IS NULL OR EXISTS (
+                     SELECT 1 FROM leases active_lease
+                     WHERE active_lease.issue_id = held_lock.issue_id
+                       AND active_lease.fencing_token = held_lock.lease_fencing_token
+                       AND active_lease.expires_at > ?1
+                 ))
+           )",
+    )?;
+    Ok(statement
+        .query_map([now], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<BTreeSet<_>, _>>()?)
+}
+
+fn frontier_delta(
+    before: &BTreeSet<String>,
+    after: &BTreeSet<String>,
+    results: &[Value],
+) -> ReadyFrontierDelta {
+    // A created ID is temporary in a dry-run. Prefer the planner's name;
+    // unnamed creates get a stable operation-position label instead.
+    let created_names: HashMap<&str, String> = results
+        .iter()
+        .filter(|result| result["op"] == "create" && result["outcome"] == "created")
+        .filter_map(|result| {
+            let id = result["issue_id"].as_str()?;
+            let name = match result["local_id"].as_str() {
+                Some(local) => format!("${local}"),
+                None => format!("create[{}]", result["index"]),
+            };
+            Some((id, name))
+        })
+        .collect();
+
+    let mut newly_ready: Vec<String> = after
+        .difference(before)
+        .map(|id| {
+            created_names
+                .get(id.as_str())
+                .cloned()
+                .unwrap_or_else(|| id.clone())
+        })
+        .collect();
+    let mut no_longer_ready: Vec<String> = before.difference(after).cloned().collect();
+    newly_ready.sort();
+    no_longer_ready.sort();
+    let newly_ready_count = newly_ready.len();
+    let no_longer_ready_count = no_longer_ready.len();
+    newly_ready.truncate(FRONTIER_DELTA_LIMIT);
+    no_longer_ready.truncate(FRONTIER_DELTA_LIMIT);
+
+    ReadyFrontierDelta {
+        before_count: before.len(),
+        after_count: after.len(),
+        newly_ready_count,
+        no_longer_ready_count,
+        newly_ready_omitted: newly_ready_count - newly_ready.len(),
+        no_longer_ready_omitted: no_longer_ready_count - no_longer_ready.len(),
+        newly_ready,
+        no_longer_ready,
+    }
+}
+
 /// Execute the manifest and roll everything back, reporting the delta a
 /// commit would produce. Created IDs in the report are provisional: they
 /// are generated per execution and commit generates fresh ones.
@@ -809,7 +907,11 @@ pub fn manifest_dry_run(
     let sequence_before = read_sequence(conn)?;
     let _secret_write = super::secret_boundary::guard_manifest(conn, manifest)?;
     let mut tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let now = crate::service::resource_locks::now_string();
+    let before = ready_frontier_ids(&tx, &now)?;
     let (results, semantic_changes) = execute_manifest_in_tx(&mut tx, config, manifest)?;
+    let after = ready_frontier_ids(&tx, &now)?;
+    let ready_frontier = Some(frontier_delta(&before, &after, &results));
     tx.rollback()?;
     Ok(ManifestReport {
         manifest_version: manifest.version,
@@ -819,6 +921,7 @@ pub fn manifest_dry_run(
         semantic_changes,
         workspace_sequence: sequence_before,
         results,
+        ready_frontier,
     })
 }
 
@@ -843,6 +946,7 @@ pub fn manifest_commit(
         semantic_changes,
         workspace_sequence: sequence_after,
         results,
+        ready_frontier: None,
     })
 }
 

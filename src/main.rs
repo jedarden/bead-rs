@@ -3375,6 +3375,34 @@ fn print_manifest_report(report: &service::ManifestReport, format: &str) -> Resu
         println!("  [{index}] {op} {target} ({outcome})");
     }
 
+    if let Some(frontier) = &report.ready_frontier {
+        println!(
+            "ready frontier: {} before, {} after; {} newly ready, {} no longer ready",
+            frontier.before_count,
+            frontier.after_count,
+            frontier.newly_ready_count,
+            frontier.no_longer_ready_count
+        );
+        for id in &frontier.newly_ready {
+            println!("  + {id}");
+        }
+        if frontier.newly_ready_omitted > 0 {
+            println!(
+                "  ... {} more newly ready omitted",
+                frontier.newly_ready_omitted
+            );
+        }
+        for id in &frontier.no_longer_ready {
+            println!("  - {id}");
+        }
+        if frontier.no_longer_ready_omitted > 0 {
+            println!(
+                "  ... {} more no longer ready omitted",
+                frontier.no_longer_ready_omitted
+            );
+        }
+    }
+
     Ok(())
 }
 

@@ -380,6 +380,104 @@ fn dry_run_reports_the_full_semantic_delta_without_mutation() {
     );
 }
 
+#[test]
+fn dry_run_shows_when_a_missing_edge_exposes_new_work() {
+    let workspace = setup("r033frontier");
+    let without_edge = write_manifest(
+        workspace.path(),
+        "without-edge.json",
+        r#"{"manifest_version": 1, "operations": [
+            {"op": "create", "local_id": "blocker", "title": "prerequisite"},
+            {"op": "create", "local_id": "dependent", "title": "dependent"}
+        ]}"#,
+    );
+    let (output, report) = manifest_json(workspace.path(), "dry-run", &without_edge);
+    assert_exit(&output, 0, "preview without edge");
+    assert_eq!(report["ready_frontier"]["before_count"], 0);
+    assert_eq!(report["ready_frontier"]["after_count"], 2);
+    assert_eq!(
+        report["ready_frontier"]["newly_ready"],
+        serde_json::json!(["$blocker", "$dependent"])
+    );
+
+    let with_edge = write_manifest(
+        workspace.path(),
+        "with-edge.json",
+        r#"{"manifest_version": 1, "operations": [
+            {"op": "create", "local_id": "blocker", "title": "prerequisite"},
+            {"op": "create", "local_id": "dependent", "title": "dependent"},
+            {"op": "dep_add", "blocked": "$dependent", "blocker": "$blocker"}
+        ]}"#,
+    );
+    let (output, report) = manifest_json(workspace.path(), "dry-run", &with_edge);
+    assert_exit(&output, 0, "preview with edge");
+    assert_eq!(report["ready_frontier"]["before_count"], 0);
+    assert_eq!(report["ready_frontier"]["after_count"], 1);
+    assert_eq!(
+        report["ready_frontier"]["newly_ready"],
+        serde_json::json!(["$blocker"])
+    );
+    assert_eq!(report["ready_frontier"]["no_longer_ready_count"], 0);
+
+    let text = manifest(workspace.path(), "dry-run", &with_edge);
+    assert_exit(&text, 0, "text preview with edge");
+    let display = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        display.contains("ready frontier: 0 before, 1 after"),
+        "{display}"
+    );
+    assert!(display.contains("  + $blocker"), "{display}");
+    assert!(!display.contains("  + $dependent"), "{display}");
+    assert_eq!(issue_count(workspace.path()), 0);
+}
+
+#[test]
+fn dry_run_bounds_delta_when_one_close_releases_many_existing_dependents() {
+    let workspace = setup("r033bound");
+    let blocker = create_issue(workspace.path(), "shared blocker");
+    let mut operations: Vec<Value> = (0..22)
+        .map(|index| {
+            serde_json::json!({"op": "create", "local_id": format!("dep{index:02}"),
+                "title": format!("dependent {index}")})
+        })
+        .collect();
+    operations.extend((0..22).map(|index| {
+        serde_json::json!({"op": "dep_add", "blocked": format!("$dep{index:02}"),
+            "blocker": blocker})
+    }));
+    let setup_body = serde_json::json!({"manifest_version": 1, "operations": operations});
+    let setup_path = write_manifest(workspace.path(), "setup.json", &setup_body.to_string());
+    let (output, setup_report) = manifest_json(workspace.path(), "commit", &setup_path);
+    assert_exit(&output, 0, "create blocked dependents");
+    let mut dependent_ids: Vec<&str> = setup_report["results"].as_array().unwrap()[..22]
+        .iter()
+        .map(|result| result["issue_id"].as_str().unwrap())
+        .collect();
+    dependent_ids.sort();
+
+    let body = serde_json::json!({"manifest_version": 1, "operations": [
+        {"op": "close", "id": blocker, "reason": "complete"}
+    ]});
+    let path = write_manifest(workspace.path(), "release.json", &body.to_string());
+    let (output, report) = manifest_json(workspace.path(), "dry-run", &path);
+    assert_exit(&output, 0, "release preview");
+    let frontier = &report["ready_frontier"];
+    assert_eq!(frontier["before_count"], 1);
+    assert_eq!(frontier["after_count"], 22);
+    assert_eq!(frontier["newly_ready_count"], 22);
+    assert_eq!(
+        frontier["newly_ready"],
+        serde_json::json!(dependent_ids[..20])
+    );
+    assert_eq!(frontier["newly_ready_omitted"], 2);
+    assert_eq!(frontier["no_longer_ready"], serde_json::json!([blocker]));
+    assert_eq!(frontier["no_longer_ready_omitted"], 0);
+
+    let text = manifest(workspace.path(), "dry-run", &path);
+    assert_exit(&text, 0, "text release preview");
+    assert!(String::from_utf8_lossy(&text.stdout).contains("2 more newly ready omitted"));
+}
+
 /// A dry-run executes the real transaction, so it fails exactly where a
 /// commit would fail -- against the same guards, with the failing
 /// operation's position prepended.

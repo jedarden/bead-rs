@@ -207,8 +207,23 @@ The JSON report is:
 ```json
 {"manifest_version": 1, "dry_run": true, "operations": 2,
  "semantic_changes": 2, "workspace_sequence": 14,
+ "ready_frontier": {"before_count": 0, "after_count": 1,
+   "newly_ready_count": 1, "no_longer_ready_count": 0,
+   "newly_ready": ["$a"], "no_longer_ready": [],
+   "newly_ready_omitted": 0, "no_longer_ready_omitted": 0},
  "results": [ ...one object per operation... ]}
 ```
+
+The ready-frontier summary compares worker eligibility immediately before
+and after all operations, inside the same dry-run transaction and with one
+lease clock. Counts cover the full frontier. Each delta list shows at most
+20 names in sorted order; its `*_omitted` count states how many additional
+changes are not displayed. Newly created beads use `$local_id` when named,
+or `create[index]` when unnamed, because their generated IDs are provisional.
+Existing beads use their stable IDs. The text format shows the same counts
+and capped lists. This is a preview of eligibility, not a reservation: the
+workspace may change before a later commit. Commit reports have no
+`ready_frontier` field.
 
 Each result names the operation's index, kind, resolved target IDs, an
 `outcome`, whether it was a `semantic_change`, and for state operations a
