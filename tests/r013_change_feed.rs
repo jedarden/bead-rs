@@ -315,6 +315,136 @@ fn test_cursor_serialization() {
 }
 
 #[test]
+fn test_strict_contract_catches_cursors_ahead_of_the_stream() {
+    let workspace = setup_workspace();
+
+    // Build a five-event stream: one create appends exactly one event.
+    for i in 0..5 {
+        Command::cargo_bin("bead")
+            .unwrap()
+            .arg("create")
+            .arg("--title")
+            .arg(format!("Strict Contract Issue {i}"))
+            .current_dir(workspace.path())
+            .assert()
+            .success();
+    }
+    let snapshot = get_latest_cursor_json(workspace.path());
+    assert_eq!(snapshot["max_sequence"], 5);
+
+    // Legacy contract (default): a future cursor reads as caught up, and the
+    // available count saturates at zero instead of going negative.
+    let changes = get_changes_since_json(workspace.path(), "105");
+    assert_eq!(changes["total_available"].as_i64(), Some(0));
+    assert!(changes["mutations"].as_array().unwrap().is_empty());
+    assert!(!changes["has_gaps"].as_bool().unwrap());
+
+    // Legacy validation still accepts the future cursor (existing fixtures
+    // rely on the unversioned behavior being unchanged).
+    Command::cargo_bin("bead")
+        .unwrap()
+        .arg("changes")
+        .arg("--validate")
+        .arg("105")
+        .current_dir(workspace.path())
+        .assert()
+        .success();
+
+    // Strict read: refused with a resynchronization request.
+    let output = Command::cargo_bin("bead")
+        .unwrap()
+        .arg("changes")
+        .arg("--since")
+        .arg("105")
+        .arg("--strict")
+        .current_dir(workspace.path())
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("resynchronize"),
+        "strict read must request resynchronization: {stderr}"
+    );
+
+    // Strict validation: invalid, non-zero exit, resync requested.
+    let output = Command::cargo_bin("bead")
+        .unwrap()
+        .arg("changes")
+        .arg("--validate")
+        .arg("105")
+        .arg("--strict")
+        .current_dir(workspace.path())
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("resynchronization"),
+        "strict validation must request resynchronization: {stderr}"
+    );
+
+    // A cursor at the watermark stays valid under the strict contract.
+    Command::cargo_bin("bead")
+        .unwrap()
+        .arg("changes")
+        .arg("--validate")
+        .arg("5")
+        .arg("--strict")
+        .current_dir(workspace.path())
+        .assert()
+        .success();
+}
+
+#[test]
+fn test_strict_contract_on_empty_store_rejects_future_cursor() {
+    // Delivery consideration: existing R013 fixtures deliberately accept
+    // cursor 42 on an empty store under the default contract. The strict
+    // contract is versioned, so those clients keep working until they
+    // migrate to --strict.
+    let workspace = setup_workspace();
+
+    Command::cargo_bin("bead")
+        .unwrap()
+        .arg("changes")
+        .arg("--validate")
+        .arg("42")
+        .current_dir(workspace.path())
+        .assert()
+        .success();
+
+    let output = Command::cargo_bin("bead")
+        .unwrap()
+        .arg("changes")
+        .arg("--validate")
+        .arg("42")
+        .arg("--strict")
+        .current_dir(workspace.path())
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("resynchronization"),
+        "strict validation must request resynchronization: {stderr}"
+    );
+
+    // Cursor 0 remains valid under both contracts.
+    Command::cargo_bin("bead")
+        .unwrap()
+        .arg("changes")
+        .arg("--validate")
+        .arg("0")
+        .arg("--strict")
+        .current_dir(workspace.path())
+        .assert()
+        .success();
+}
+
+#[test]
 fn test_gap_detection() {
     let workspace = setup_workspace();
 

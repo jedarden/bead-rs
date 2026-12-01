@@ -4,6 +4,15 @@
 //! to track changes to the workspace incrementally without needing a daemon or
 //! network service. The change feed provides deterministic public mutation records,
 //! snapshot identity for position tracking, and explicit gap detection.
+//!
+//! Cursor validation is versioned: the unversioned entry points
+//! ([`get_changes_since`], [`validate_cursor`]) keep the legacy lenient
+//! behavior for existing clients, while [`get_changes_since_with_contract`]
+//! and [`validate_cursor_with_contract`] take a [`CursorContract`] —
+//! [`CursorContract::V2`] refuses cursors ahead of the event stream and
+//! requests resynchronization instead of reporting them as caught up.
+//! Negative cursor sequences are rejected under both contracts, and
+//! `total_available` is clamped at zero under both contracts.
 
 use crate::error::Error;
 use serde::{Deserialize, Serialize};
@@ -161,11 +170,68 @@ pub fn get_snapshot_identity(conn: &rusqlite::Connection) -> Result<SnapshotIden
     })
 }
 
+/// Cursor-validation contract for change-feed reads and validation requests
+///
+/// The stricter behavior is versioned so clients and fixtures that
+/// legitimately hold a cursor ahead of the event stream keep working while
+/// new clients get fail-closed validation. Migrate by selecting
+/// [`CursorContract::V2`] through [`get_changes_since_with_contract`] and
+/// [`validate_cursor_with_contract`]; the unversioned entry points keep the
+/// legacy behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorContract {
+    /// Legacy lenient contract: any non-negative cursor is accepted and a
+    /// cursor ahead of the advertised watermark reads as caught up (empty
+    /// batch, zero available). Retained for existing R013 clients; new
+    /// clients should use [`CursorContract::V2`].
+    V1,
+    /// Strict contract: a cursor ahead of the advertised watermark is
+    /// refused and requests resynchronization from a full checkpoint
+    /// instead of being silently accepted as caught up. Negative sequences
+    /// are rejected under both contracts.
+    V2,
+}
+
+/// Reject cursors with a negative sequence under every contract
+///
+/// Event sequences are assigned from 0 upward, so a negative cursor cannot
+/// address any position in the stream. Accepting one silently corrupts the
+/// availability arithmetic (`watermark - sequence` over-reports) instead of
+/// failing.
+fn ensure_sequence_not_negative(cursor: &Cursor) -> Result<(), Error> {
+    if cursor.sequence < 0 {
+        return Err(Error::validation(format!(
+            "Cursor sequence {} is negative; event sequences start at 0",
+            cursor.sequence
+        )));
+    }
+    Ok(())
+}
+
+/// Error for a strict-contract read with a cursor ahead of the stream
+///
+/// The message names the resynchronization path so the consumer cannot
+/// mistake the refusal for an empty-but-healthy stream.
+fn ahead_of_stream_error(cursor_sequence: i64, watermark: i64) -> Error {
+    Error::validation(format!(
+        "Cursor sequence {} is ahead of the event stream (watermark {}); \
+         the consumer's state no longer matches this workspace - \
+         resynchronize from a full checkpoint before reading incrementally",
+        cursor_sequence, watermark
+    ))
+}
+
 /// Get changes since a cursor position
 ///
-/// This returns all mutation records that occurred after the given cursor.
-/// If gaps are detected in the sequence, has_gaps will be true and consumers
-/// should resynchronize from a full checkpoint.
+/// Legacy lenient contract ([`CursorContract::V1`]): this returns all
+/// mutation records that occurred after the given cursor. If gaps are
+/// detected in the sequence, has_gaps will be true and consumers should
+/// resynchronize from a full checkpoint. A cursor ahead of the advertised
+/// watermark reads as caught up; strict clients should call
+/// [`get_changes_since_with_contract`] with [`CursorContract::V2`].
+///
+/// `total_available` is clamped at zero under every contract: it is never
+/// negative, even for a cursor ahead of the stream.
 ///
 /// The advertised snapshot identity, the gap counts and the event rows are all
 /// read inside one short SQLite read transaction, so a writer appending events
@@ -176,10 +242,33 @@ pub fn get_snapshot_identity(conn: &rusqlite::Connection) -> Result<SnapshotIden
 /// old WAL pages it pins) alive.
 ///
 /// `conn` must not have a transaction open; this function opens its own.
+///
+/// Retained (and exercised by the unit tests below) for existing R013
+/// clients; new clients should call [`get_changes_since_with_contract`].
+#[allow(dead_code)]
 pub fn get_changes_since(
     conn: &rusqlite::Connection,
     cursor: &Cursor,
 ) -> Result<ChangeFeed, Error> {
+    get_changes_since_with_contract(conn, cursor, CursorContract::V1)
+}
+
+/// Get changes since a cursor position under an explicit cursor contract
+///
+/// Behaves like [`get_changes_since`], with the validation contract selected
+/// by the caller. Under [`CursorContract::V2`] a cursor ahead of the
+/// advertised watermark is refused with an error that requests
+/// resynchronization, so a future cursor can never be reported as a healthy
+/// empty read. `total_available` is clamped at zero under every contract.
+///
+/// `conn` must not have a transaction open; this function opens its own.
+pub fn get_changes_since_with_contract(
+    conn: &rusqlite::Connection,
+    cursor: &Cursor,
+    contract: CursorContract,
+) -> Result<ChangeFeed, Error> {
+    ensure_sequence_not_negative(cursor)?;
+
     // One deferred read transaction pins a single snapshot of the database for
     // every read below. Previously the metadata, the gap counts and the event
     // rows each observed a fresh snapshot, so an interleaved writer could make
@@ -191,11 +280,20 @@ pub fn get_changes_since(
     let snapshot = get_snapshot_identity(&tx)?;
     let watermark = snapshot.max_sequence;
 
+    // Strict contract: a cursor ahead of the advertised watermark can never
+    // be served incrementally. Fail closed and request resynchronization
+    // instead of reporting a healthy empty read (the legacy behavior).
+    if contract == CursorContract::V2 && cursor.sequence > watermark {
+        drop(tx);
+        return Err(ahead_of_stream_error(cursor.sequence, watermark));
+    }
+
     // Check for gaps in the sequence against the advertised watermark
     let has_gaps = detect_gaps_within(&tx, cursor.sequence, watermark)?;
 
-    // Get total count of available events
-    let total_available = watermark - cursor.sequence;
+    // Get total count of available events; clamped at zero so a future
+    // cursor can never produce a negative available count under any contract.
+    let total_available = (watermark - cursor.sequence).max(0);
 
     // Fetch raw rows capped at the advertised watermark: every emitted
     // sequence is at or below it by construction, even if rows above it are
@@ -343,6 +441,8 @@ pub fn get_gap_info(
     conn: &rusqlite::Connection,
     cursor: &Cursor,
 ) -> Result<Option<GapInfo>, Error> {
+    ensure_sequence_not_negative(cursor)?;
+
     if !detect_gaps(conn, cursor.sequence)? {
         return Ok(None);
     }
@@ -368,9 +468,49 @@ pub fn get_gap_info(
 
 /// Validate that a cursor is still valid (no gaps have occurred)
 ///
-/// Returns true if the cursor position is still valid for incremental reading,
-/// false if gaps have been detected and the consumer should resynchronize.
+/// Legacy lenient contract ([`CursorContract::V1`]): returns true if the
+/// cursor position is still valid for incremental reading, false if gaps
+/// have been detected and the consumer should resynchronize. A cursor ahead
+/// of the event stream validates as caught up; strict clients should call
+/// [`validate_cursor_with_contract`] with [`CursorContract::V2`].
+///
+/// Retained (and exercised by the unit tests below) for existing R013
+/// clients.
+#[allow(dead_code)]
 pub fn validate_cursor(conn: &rusqlite::Connection, cursor: &Cursor) -> Result<bool, Error> {
+    validate_cursor_with_contract(conn, cursor, CursorContract::V1)
+}
+
+/// Validate that a cursor is still valid under an explicit cursor contract
+///
+/// Returns true if the cursor position is still valid for incremental
+/// reading, false if the consumer should resynchronize. Under
+/// [`CursorContract::V2`] a cursor ahead of the advertised watermark is
+/// invalid: the consumer's state predates a stream the store does not
+/// contain, so incremental reading is impossible and resynchronization is
+/// required. Negative sequences are rejected with an error under both
+/// contracts.
+pub fn validate_cursor_with_contract(
+    conn: &rusqlite::Connection,
+    cursor: &Cursor,
+    contract: CursorContract,
+) -> Result<bool, Error> {
+    ensure_sequence_not_negative(cursor)?;
+
+    // Strict contract: refuse a cursor ahead of the advertised watermark
+    // before the gap checks, which cannot see a future cursor (there is
+    // nothing missing between it and the watermark).
+    if contract == CursorContract::V2 {
+        let watermark: i64 = conn
+            .query_row("SELECT COALESCE(MAX(sequence), 0) FROM events", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to query max sequence: {}", e)))?;
+        if cursor.sequence > watermark {
+            return Ok(false);
+        }
+    }
+
     // Check if there are any events at or before the cursor position
     let exists: bool = conn
         .query_row(
@@ -554,6 +694,160 @@ mod tests {
             assert_eq!(feed.returned_count, 0);
             assert_eq!(feed.total_available, 0);
             assert!(!feed.has_gaps);
+        }
+
+        /// Acceptance check: against a five-event store, a strict read of
+        /// sequence 105 is refused with an error that requests
+        /// resynchronization.
+        #[test]
+        fn strict_read_rejects_a_cursor_ahead_of_the_stream() {
+            let conn = test_conn();
+            for seq in 1..=5 {
+                insert_event(&conn, seq);
+            }
+
+            let err = get_changes_since_with_contract(
+                &conn,
+                &Cursor::at_sequence(105),
+                CursorContract::V2,
+            )
+            .unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("resynchronize"),
+                "the error must request resynchronization: {}",
+                message
+            );
+            assert!(
+                message.contains("105") && message.contains("watermark 5"),
+                "the error must name the cursor and the watermark: {}",
+                message
+            );
+        }
+
+        /// Acceptance check: a future cursor can never produce a negative
+        /// available count. The legacy contract clamps the count to zero
+        /// instead of reporting `watermark - 105 = -100`.
+        #[test]
+        fn availability_never_goes_negative_for_a_future_cursor() {
+            let conn = test_conn();
+            for seq in 1..=5 {
+                insert_event(&conn, seq);
+            }
+
+            let feed = get_changes_since(&conn, &Cursor::at_sequence(105)).unwrap();
+            assert_eq!(feed.total_available, 0);
+            assert_eq!(feed.returned_count, 0);
+            assert!(!feed.has_gaps);
+        }
+
+        /// The strict contract turns a future cursor into a resynchronization
+        /// request on validation; the legacy contract still accepts it,
+        /// which existing fixtures rely on.
+        #[test]
+        fn strict_validation_requests_resync_for_a_future_cursor() {
+            let conn = test_conn();
+            for seq in 1..=5 {
+                insert_event(&conn, seq);
+            }
+
+            assert!(!validate_cursor_with_contract(
+                &conn,
+                &Cursor::at_sequence(105),
+                CursorContract::V2
+            )
+            .unwrap());
+            assert!(validate_cursor(&conn, &Cursor::at_sequence(105)).unwrap());
+        }
+
+        /// Delivery consideration: existing R013 fixtures deliberately
+        /// validate cursor 42 on an empty store and must keep passing under
+        /// the default contract; the strict contract refuses it.
+        #[test]
+        fn legacy_contract_keeps_accepting_a_future_cursor_on_an_empty_store() {
+            let conn = test_conn();
+
+            assert!(validate_cursor(&conn, &Cursor::at_sequence(42)).unwrap());
+            assert!(validate_cursor_with_contract(
+                &conn,
+                &Cursor::at_sequence(42),
+                CursorContract::V1
+            )
+            .unwrap());
+            assert!(!validate_cursor_with_contract(
+                &conn,
+                &Cursor::at_sequence(42),
+                CursorContract::V2
+            )
+            .unwrap());
+
+            let err = get_changes_since_with_contract(
+                &conn,
+                &Cursor::at_sequence(42),
+                CursorContract::V2,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("resynchronize"),
+                "strict reads of a future cursor request resynchronization: {}",
+                err
+            );
+        }
+
+        /// Negative sequences are malformed in every contract: they cannot
+        /// address any stream position and they corrupt availability math.
+        #[test]
+        fn negative_sequences_are_rejected_on_reads_and_validation() {
+            let conn = test_conn();
+            for seq in 1..=5 {
+                insert_event(&conn, seq);
+            }
+
+            for contract in [CursorContract::V1, CursorContract::V2] {
+                let err =
+                    get_changes_since_with_contract(&conn, &Cursor::at_sequence(-1), contract)
+                        .unwrap_err();
+                assert!(
+                    err.to_string().contains("negative"),
+                    "reads reject negative cursors: {}",
+                    err
+                );
+
+                let err = validate_cursor_with_contract(&conn, &Cursor::at_sequence(-1), contract)
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("negative"),
+                    "validation rejects negative cursors: {}",
+                    err
+                );
+            }
+
+            let err = get_gap_info(&conn, &Cursor::at_sequence(-1)).unwrap_err();
+            assert!(err.to_string().contains("negative"));
+        }
+
+        /// Within the stream, the strict contract reads exactly like the
+        /// legacy one: the versioning only changes out-of-stream behavior.
+        #[test]
+        fn strict_read_matches_legacy_within_the_stream() {
+            let conn = test_conn();
+            for seq in 1..=5 {
+                insert_event(&conn, seq);
+            }
+
+            let strict =
+                get_changes_since_with_contract(&conn, &Cursor::at_sequence(2), CursorContract::V2)
+                    .unwrap();
+            assert_eq!(strict.snapshot.max_sequence, 5);
+            assert_eq!(strict.total_available, 3);
+            assert_eq!(strict.returned_count, 3);
+            let sequences: Vec<i64> = strict.mutations.iter().map(|m| m.sequence).collect();
+            assert_eq!(sequences, vec![3, 4, 5]);
+            assert!(!strict.has_gaps);
+
+            let legacy = get_changes_since(&conn, &Cursor::at_sequence(2)).unwrap();
+            assert_eq!(legacy.total_available, strict.total_available);
+            assert_eq!(legacy.returned_count, strict.returned_count);
         }
 
         /// Sets the shared writer-done flag on drop, including during panic

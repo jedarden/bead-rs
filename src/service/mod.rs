@@ -63,7 +63,8 @@ pub use archaeology::{
 pub use attempt::{get_attempt_summary, resolve_attempt, AttemptSummary};
 pub use capabilities::generate_capabilities;
 pub use changes::{
-    get_changes_since, get_gap_info, get_snapshot_identity, validate_cursor, Cursor,
+    get_changes_since_with_contract, get_gap_info, get_snapshot_identity,
+    validate_cursor_with_contract, Cursor, CursorContract,
 };
 pub use checkpoint::{
     acquire_checkpoint_publication_lock, flush_checkpoint, forensic_checkpoint_status,

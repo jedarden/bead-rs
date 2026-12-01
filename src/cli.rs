@@ -3189,6 +3189,7 @@ EXAMPLES:
   bead changes --since 42 --json         # Events after sequence 42
   bead changes --snapshot                # Snapshot identity of this workspace
   bead changes --validate <CURSOR>       # Check a cursor for gaps
+  bead changes --since 42 --strict       # Strict cursor contract
 
 Exactly one of --latest, --since, --snapshot, or --validate is expected.
 This feed is local to the workspace; bead-rs performs no network access."
@@ -3209,6 +3210,15 @@ pub struct ChangesOptions {
     /// Validate a cursor and check for gaps
     #[arg(long)]
     pub validate: Option<String>,
+
+    /// Apply the strict cursor contract (V2)
+    ///
+    /// By default cursors ahead of the event stream are accepted for
+    /// compatibility with existing fixtures. Under --strict a cursor ahead
+    /// of the advertised watermark is refused and requests resynchronization
+    /// from a full checkpoint; negative sequences are rejected either way.
+    #[arg(long)]
+    pub strict: bool,
 
     /// Output in JSON format
     #[arg(long)]

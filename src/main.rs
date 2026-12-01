@@ -5236,6 +5236,15 @@ fn cmd_changes(opts: cli::ChangesOptions) -> Result<()> {
     let conn = store::open_configured_connection(&db_path)
         .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to open database: {}", e)))?;
 
+    // The default contract stays lenient for compatibility with existing
+    // fixtures that hold cursors ahead of the event stream; --strict selects
+    // the V2 contract, which requests resynchronization for those cursors.
+    let contract = if opts.strict {
+        service::CursorContract::V2
+    } else {
+        service::CursorContract::V1
+    };
+
     // Handle different modes
     if opts.latest {
         // Get latest cursor position
@@ -5275,12 +5284,13 @@ fn cmd_changes(opts: cli::ChangesOptions) -> Result<()> {
     if let Some(cursor_str) = opts.validate {
         // Validate cursor and check for gaps
         let cursor = service::Cursor::from_string(&cursor_str)?;
-        let is_valid = service::validate_cursor(&conn, &cursor)?;
+        let is_valid = service::validate_cursor_with_contract(&conn, &cursor, contract)?;
 
         if opts.json {
             let result = serde_json::json!({
                 "cursor": cursor_str,
                 "valid": is_valid,
+                "strict": opts.strict,
             });
             println!("{}", serde_json::to_string_pretty(&result).unwrap());
         } else {
@@ -5288,24 +5298,32 @@ fn cmd_changes(opts: cli::ChangesOptions) -> Result<()> {
                 println!("Cursor '{}' is valid - no gaps detected", cursor_str);
             } else {
                 println!(
-                    "Cursor '{}' is INVALID - gaps detected, resynchronization required",
+                    "Cursor '{}' is INVALID - resynchronization required",
                     cursor_str
                 );
             }
 
-            // Show gap details if available
+            // Show gap details if available. An invalid cursor with no gap
+            // details is ahead of the event stream (strict contract): the
+            // consumer holds a position the store never reached.
             if let Some(gap_info) = service::get_gap_info(&conn, &cursor)? {
                 println!("  Gap details:");
                 println!("    Expected sequence: {}", gap_info.expected);
                 println!("    Actual first sequence: {}", gap_info.actual);
                 println!("    Gap size: {} events", gap_info.gap_size);
+            } else if !is_valid {
+                println!(
+                    "  The cursor is ahead of the event stream - resynchronize from a full checkpoint."
+                );
             }
         }
 
         return if is_valid {
             Ok(())
         } else {
-            Err(Error::validation("Gap detected in event sequence"))
+            Err(Error::validation(
+                "Cursor invalid - resynchronization required",
+            ))
         };
     }
 
@@ -5334,7 +5352,7 @@ fn cmd_changes(opts: cli::ChangesOptions) -> Result<()> {
     // Get changes since cursor
     let cursor_str = opts.since.unwrap();
     let cursor = service::Cursor::from_string(&cursor_str)?;
-    let change_feed = service::get_changes_since(&conn, &cursor)?;
+    let change_feed = service::get_changes_since_with_contract(&conn, &cursor, contract)?;
 
     if opts.json {
         let output = serde_json::to_string_pretty(&change_feed).map_err(|e| {
