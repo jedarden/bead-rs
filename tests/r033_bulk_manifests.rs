@@ -498,6 +498,10 @@ fn commit_report_does_not_claim_a_dry_run_frontier() {
     let (output, report) = manifest_json(workspace.path(), "commit", &path);
     assert_exit(&output, 0, "frontier-moving commit");
     assert_eq!(issue_count(workspace.path()), 1);
+    // Anchor on a field every report carries: `manifest_json` degrades an
+    // unparseable stdout to Value::Null, for which every lookup is absent,
+    // so a bare absence check could pass without ever seeing real output.
+    assert_eq!(report["dry_run"], false, "parsed a commit report: {report}");
     assert!(
         report.get("ready_frontier").is_none(),
         "commit JSON must not carry the dry-run frontier preview: {report}"
