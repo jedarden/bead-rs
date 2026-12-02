@@ -817,8 +817,10 @@ fn read_sequence(conn: &Connection) -> Result<i64> {
 
 /// Snapshot the worker-visible frontier with one lease clock for both sides
 /// of the preview. The predicate matches `list --ready`, without its limit,
-/// ordering, or starvation diagnostic side effects.
-fn ready_frontier_ids(conn: &Connection, now: &str) -> Result<BTreeSet<String>> {
+/// ordering, or starvation diagnostic side effects. `pub(crate)` so the
+/// prerequisite analyses reuse the same readiness rules instead of keeping
+/// a second copy of the predicate that could drift.
+pub(crate) fn ready_frontier_ids(conn: &Connection, now: &str) -> Result<BTreeSet<String>> {
     let mut statement = conn.prepare(
         "SELECT id FROM issues
          WHERE base_status = 'open'

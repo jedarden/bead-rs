@@ -34,6 +34,14 @@ All notable changes to bead-rs are documented in this file.
   are skipped through the existing condition evaluation, informational and
   verification edges are never traversed, and an on-path set terminates the
   walk on an unexpected cycle in a restored or imported store.
+- Ready lower-priority blocker detection: `low_priority_ready_blockers`
+  composes that traversal with the native ready-frontier rules to surface
+  frontier prerequisites that are claimable now but carry a numerically
+  higher (worse) declared priority than the open P0 bead waiting on them.
+  Findings group one per prerequisite and retain every affected urgent
+  dependent with its full active path; a closed or non-ready prerequisite
+  and an inactive path yield nothing. Reporting is read-only —
+  reprioritization stays with the operator.
 
 Publication and lab/codinghome installation remain gated on exact-source,
 candidate and fleet evidence. This entry is not a release receipt. Historical

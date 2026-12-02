@@ -167,5 +167,8 @@ pub use policy::{FindingCategory, FindingSeverity, PolicyDiagnosticStatus, Polic
 #[allow(dead_code)]
 pub mod prerequisites;
 #[allow(unused_imports)]
-pub use prerequisites::{active_prerequisite_paths, PrerequisitePath};
+pub use prerequisites::{
+    active_prerequisite_paths, low_priority_ready_blockers, LowPriorityBlockerFinding,
+    PrerequisitePath, UrgentDependentPath,
+};
 pub mod projection;

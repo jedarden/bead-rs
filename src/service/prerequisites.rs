@@ -10,6 +10,13 @@
 //! conditional edges, and informational edges (`relates_to`, `verifies`) are
 //! never traversed.
 //!
+//! On top of those paths, [`low_priority_ready_blockers`] surfaces the
+//! tension between the ready frontier's priority ordering and urgent work:
+//! a frontier prerequisite that is claimable *right now* but whose declared
+//! priority is numerically higher (worse) than the open P0 bead waiting on
+//! it. Reporting is read-only too, and reprioritization stays with the
+//! operator — nothing here rewrites a priority.
+//!
 //! The traversal is read-only: it issues queries only and appends no events,
 //! mutates no rows, and publishes no checkpoint. `blocks` cycles are
 //! rejected at insertion time, but a restored or imported store can still
@@ -20,9 +27,10 @@
 use crate::error::Result;
 use crate::service::conditions::ConditionExpr;
 use crate::service::dependencies::is_conditional_dependency_active;
+use crate::service::manifest::ready_frontier_ids;
 use crate::store::SqliteStore;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// One unfinished blocking chain behind an open P0 bead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -186,6 +194,141 @@ fn extend_with_active_paths(
         paths.push(PrerequisitePath { ids: path.clone() });
     }
     Ok(())
+}
+
+/// One ready prerequisite whose declared priority is numerically higher
+/// (worse) than the urgent open P0 bead waiting on it.
+///
+/// The finding is the tension, not a proposed change: the ready frontier
+/// orders this prerequisite behind any equal-or-better-priority work, so
+/// the urgent dependent waits even though the prerequisite is claimable
+/// right now. Raising the prerequisite's priority is the operator's
+/// decision and is never performed here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LowPriorityBlockerFinding {
+    /// The frontier prerequisite: ready per the native ready-frontier
+    /// rules, with a declared priority numerically higher (worse) than
+    /// every affected dependent's.
+    pub prerequisite_id: String,
+    /// The prerequisite's declared priority as stored.
+    pub prerequisite_priority: i64,
+    /// Every affected open P0 dependent, each with the full active path it
+    /// waits through to this prerequisite. Sorted by dependent ID, then by
+    /// path, so equal scenarios always report identically.
+    pub affected: Vec<UrgentDependentPath>,
+}
+
+/// One affected urgent dependent and the active path it waits through.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UrgentDependentPath {
+    /// The open P0 bead this path starts from.
+    pub dependent_id: String,
+    /// Full bead-ID path from the dependent (index 0) through every active
+    /// unfinished prerequisite to this finding's prerequisite, exactly as
+    /// [`active_prerequisite_paths`] enumerates it. A dependent reachable
+    /// through two distinct branches contributes one entry per path.
+    pub path: Vec<String>,
+}
+
+/// Finds ready prerequisites whose declared priority is numerically higher
+/// (worse) than the open P0 beads they actively block.
+///
+/// The analysis composes the two existing views rather than re-deriving
+/// either:
+///
+/// - [`active_prerequisite_paths`] supplies the active chains — only
+///   `blocks` edges that are unqualified or currently active, through
+///   unfinished prerequisites, rooted at open P0 beads;
+/// - the native ready-frontier rules supply readiness, evaluated with the
+///   same [`ready_frontier_ids`] snapshot the manifest preview uses (itself
+///   the exact `list --ready` predicate): open, unassigned, not manually
+///   blocked, no unfinished `blocks` blockers, and no conflicting foreign
+///   resource lock.
+///
+/// Each path's frontier prerequisite — its final entry, the work whose
+/// completion would shorten the chain — is the only candidate: every bead
+/// above it on the path is itself blocked through an active edge and can
+/// therefore never sit on the ready frontier. A ready candidate whose
+/// declared priority is numerically higher than the dependent's becomes a
+/// finding, grouped one per prerequisite with every affected dependent and
+/// its path retained. A closed prerequisite is never traversed, a
+/// non-ready prerequisite fails the frontier rules, and an inactive path
+/// never reaches the candidate — each yields no finding. Output order is
+/// deterministic: findings by prerequisite ID, affected entries by
+/// dependent ID then path.
+pub fn low_priority_ready_blockers(
+    store: &mut SqliteStore,
+) -> Result<Vec<LowPriorityBlockerFinding>> {
+    let paths = active_prerequisite_paths(store)?;
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let priorities = load_priorities(store)?;
+    let now = crate::service::resource_locks::now_string();
+    let ready = {
+        let conn = store.conn();
+        ready_frontier_ids(conn, &now)?
+    };
+
+    // One finding per prerequisite; every affected dependent is retained
+    // under it, so a prerequisite delaying several urgent beads is one
+    // report with one affected entry per dependent and path.
+    let mut grouped: BTreeMap<String, Vec<UrgentDependentPath>> = BTreeMap::new();
+    for PrerequisitePath { ids: path } in paths {
+        let dependent = path[0].clone();
+        let prerequisite = path[path.len() - 1].clone();
+        if !ready.contains(&prerequisite) {
+            continue;
+        }
+        let (Some(&dependent_priority), Some(&prerequisite_priority)) =
+            (priorities.get(&dependent), priorities.get(&prerequisite))
+        else {
+            continue;
+        };
+        if prerequisite_priority <= dependent_priority {
+            continue;
+        }
+        grouped
+            .entry(prerequisite.clone())
+            .or_default()
+            .push(UrgentDependentPath {
+                dependent_id: dependent,
+                path,
+            });
+    }
+
+    Ok(grouped
+        .into_iter()
+        .map(|(prerequisite_id, mut affected)| {
+            affected.sort_by(|a, b| {
+                a.dependent_id
+                    .cmp(&b.dependent_id)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            let prerequisite_priority = priorities[&prerequisite_id];
+            LowPriorityBlockerFinding {
+                prerequisite_id,
+                prerequisite_priority,
+                affected,
+            }
+        })
+        .collect())
+}
+
+/// `id -> priority` for every issue, read once so the comparison and the
+/// finding's reported priority see one consistent snapshot.
+fn load_priorities(store: &mut SqliteStore) -> Result<HashMap<String, i64>> {
+    let mut priorities = HashMap::new();
+    {
+        let conn = store.conn();
+        let mut stmt = conn.prepare("SELECT id, priority FROM issues")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            priorities.insert(row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
+        }
+    }
+    Ok(priorities)
 }
 
 #[cfg(test)]
@@ -399,6 +542,273 @@ mod tests {
         assert!(
             paths.is_empty(),
             "an open P1, an in-progress P0, and a closed bead root nothing"
+        );
+    }
+
+    // --- ready lower-priority blocker detection ---------------------------
+
+    /// Builds the expected finding for a prerequisite with the given
+    /// priority and `(dependent, path)` pairs.
+    fn finding(
+        prerequisite: &str,
+        priority: i64,
+        affected: &[(&str, &[&str])],
+    ) -> LowPriorityBlockerFinding {
+        LowPriorityBlockerFinding {
+            prerequisite_id: prerequisite.to_string(),
+            prerequisite_priority: priority,
+            affected: affected
+                .iter()
+                .map(|(dependent, ids)| UrgentDependentPath {
+                    dependent_id: (*dependent).to_string(),
+                    path: ids.iter().map(|id| id.to_string()).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    fn set_assignee(store: &mut SqliteStore, id: &str, assignee: &str) {
+        store
+            .conn()
+            .execute(
+                "UPDATE issues SET assignee = ?1 WHERE id = ?2",
+                [assignee, id],
+            )
+            .unwrap();
+    }
+
+    fn set_manual_blocked(store: &mut SqliteStore, id: &str) {
+        store
+            .conn()
+            .execute("UPDATE issues SET manual_blocked = 1 WHERE id = ?1", [id])
+            .unwrap();
+    }
+
+    /// Gives `claimer` the `resource_key` and makes `holder` hold a lock on
+    /// it under an ordinary non-leased claim (NULL fencing token), the
+    /// shape that conflicts with any other bead claiming the same key.
+    fn lock_resource(store: &mut SqliteStore, resource_key: &str, claimer: &str, holder: &str) {
+        let conn = store.conn();
+        conn.execute(
+            "INSERT INTO issue_resource_keys (issue_id, resource_key) VALUES (?1, ?2)",
+            [claimer, resource_key],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO issue_resource_keys (issue_id, resource_key) VALUES (?1, ?2)",
+            [holder, resource_key],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resource_locks (resource_key, issue_id, lease_fencing_token, acquired_at)
+             VALUES (?1, ?2, NULL, '2026-12-02T00:00:00Z')",
+            [resource_key, holder],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ready_p3_blocking_two_p0s_is_one_finding_with_both_paths() {
+        let (mut store, _temp) = test_store();
+        issue(&mut store, "p0-a", 0, "open");
+        issue(&mut store, "p0-b", 0, "open");
+        issue(&mut store, "leaf", 3, "open");
+        blocks(&mut store, "p0-a", "leaf");
+        blocks(&mut store, "p0-b", "leaf");
+
+        let findings = low_priority_ready_blockers(&mut store).unwrap();
+        assert_eq!(
+            findings,
+            vec![finding(
+                "leaf",
+                3,
+                &[("p0-a", &["p0-a", "leaf"]), ("p0-b", &["p0-b", "leaf"])],
+            )],
+            "one finding per prerequisite, both urgent dependents retained"
+        );
+    }
+
+    #[test]
+    fn multi_hop_path_reports_the_full_route() {
+        let (mut store, _temp) = test_store();
+        issue(&mut store, "p0", 0, "open");
+        issue(&mut store, "mid", 1, "open");
+        issue(&mut store, "leaf", 3, "open");
+        blocks(&mut store, "p0", "mid");
+        blocks(&mut store, "mid", "leaf");
+
+        let findings = low_priority_ready_blockers(&mut store).unwrap();
+        assert_eq!(
+            findings,
+            vec![finding("leaf", 3, &[("p0", &["p0", "mid", "leaf"])])],
+            "the frontier of the chain is the candidate, with the whole route retained"
+        );
+    }
+
+    #[test]
+    fn one_finding_groups_every_branch_reaching_the_same_prerequisite() {
+        let (mut store, _temp) = test_store();
+        issue(&mut store, "p0", 0, "open");
+        issue(&mut store, "b1", 1, "open");
+        issue(&mut store, "b2", 2, "open");
+        issue(&mut store, "leaf", 3, "open");
+        blocks(&mut store, "p0", "b1");
+        blocks(&mut store, "p0", "b2");
+        blocks(&mut store, "b1", "leaf");
+        blocks(&mut store, "b2", "leaf");
+
+        let findings = low_priority_ready_blockers(&mut store).unwrap();
+        assert_eq!(
+            findings,
+            vec![finding(
+                "leaf",
+                3,
+                &[("p0", &["p0", "b1", "leaf"]), ("p0", &["p0", "b2", "leaf"])],
+            )],
+            "a dependent reachable through two branches contributes one entry per path, \
+             sorted by path"
+        );
+    }
+
+    #[test]
+    fn closed_prerequisite_produces_no_finding() {
+        let (mut store, _temp) = test_store();
+        issue(&mut store, "p0", 0, "open");
+        issue(&mut store, "done", 3, "closed");
+        blocks(&mut store, "p0", "done");
+
+        let findings = low_priority_ready_blockers(&mut store).unwrap();
+        assert!(
+            findings.is_empty(),
+            "a finished prerequisite never blocks or reports anything"
+        );
+    }
+
+    #[test]
+    fn equal_priority_prerequisite_produces_no_finding() {
+        let (mut store, _temp) = test_store();
+        issue(&mut store, "p0", 0, "open");
+        issue(&mut store, "peer", 0, "open");
+        blocks(&mut store, "p0", "peer");
+
+        let findings = low_priority_ready_blockers(&mut store).unwrap();
+        assert!(
+            findings.is_empty(),
+            "an equal declared priority is not numerically higher"
+        );
+    }
+
+    #[test]
+    fn assigned_prerequisite_produces_no_finding() {
+        let (mut store, _temp) = test_store();
+        issue(&mut store, "p0", 0, "open");
+        issue(&mut store, "claimed", 3, "open");
+        blocks(&mut store, "p0", "claimed");
+        set_assignee(&mut store, "claimed", "worker-1");
+
+        let findings = low_priority_ready_blockers(&mut store).unwrap();
+        assert!(
+            findings.is_empty(),
+            "an assigned prerequisite is off the ready frontier"
+        );
+    }
+
+    #[test]
+    fn in_progress_prerequisite_produces_no_finding() {
+        let (mut store, _temp) = test_store();
+        issue(&mut store, "p0", 0, "open");
+        issue(&mut store, "working", 3, "in_progress");
+        blocks(&mut store, "p0", "working");
+
+        let findings = low_priority_ready_blockers(&mut store).unwrap();
+        assert!(
+            findings.is_empty(),
+            "only an open prerequisite is claimable right now"
+        );
+    }
+
+    #[test]
+    fn manually_blocked_prerequisite_produces_no_finding() {
+        let (mut store, _temp) = test_store();
+        issue(&mut store, "p0", 0, "open");
+        issue(&mut store, "held", 3, "open");
+        blocks(&mut store, "p0", "held");
+        set_manual_blocked(&mut store, "held");
+
+        let findings = low_priority_ready_blockers(&mut store).unwrap();
+        assert!(
+            findings.is_empty(),
+            "a manually blocked prerequisite is deliberately off the frontier"
+        );
+    }
+
+    #[test]
+    fn prerequisite_with_its_own_unclosed_blocker_is_not_ready() {
+        let (mut store, _temp) = test_store();
+        issue(&mut store, "p0", 0, "open");
+        issue(&mut store, "hidden", 2, "open");
+        issue(&mut store, "leaf", 3, "open");
+        // An inactive conditional edge: the traversal correctly fronts
+        // `leaf` (the path to `hidden` is not active), but the native
+        // ready-frontier rules count any unclosed `blocks` blocker without
+        // evaluating conditions, so `leaf` is not claimable and must not
+        // be reported. The native rule wins.
+        let condition = ConditionExpr::Equals {
+            field: "priority".to_string(),
+            value: serde_json::json!(99),
+        };
+        blocks(&mut store, "p0", "leaf");
+        add_dependency(&mut store, "leaf", "hidden", "blocks", Some(&condition)).unwrap();
+
+        let findings = low_priority_ready_blockers(&mut store).unwrap();
+        assert!(
+            findings.is_empty(),
+            "a prerequisite with an unclosed blocker is not on the ready frontier"
+        );
+    }
+
+    #[test]
+    fn resource_conflict_prerequisite_produces_no_finding() {
+        let (mut store, _temp) = test_store();
+        issue(&mut store, "p0", 0, "open");
+        issue(&mut store, "leaf", 3, "open");
+        issue(&mut store, "holder", 2, "in_progress");
+        blocks(&mut store, "p0", "leaf");
+        lock_resource(&mut store, "res:one", "leaf", "holder");
+
+        let findings = low_priority_ready_blockers(&mut store).unwrap();
+        assert!(
+            findings.is_empty(),
+            "a prerequisite whose resource key another bead holds cannot be claimed"
+        );
+    }
+
+    #[test]
+    fn inactive_path_produces_no_finding_until_the_condition_holds() {
+        let (mut store, _temp) = test_store();
+        issue(&mut store, "p0", 0, "open");
+        issue(&mut store, "leaf", 3, "open");
+        // Active only while `leaf` is P1; at P3 the edge is inactive and
+        // nothing can be reported.
+        let condition = ConditionExpr::Equals {
+            field: "priority".to_string(),
+            value: serde_json::json!(1),
+        };
+        add_dependency(&mut store, "p0", "leaf", "blocks", Some(&condition)).unwrap();
+
+        let findings = low_priority_ready_blockers(&mut store).unwrap();
+        assert!(findings.is_empty(), "an inactive path reaches no candidate");
+
+        // Positive control: flipping `leaf` to P1 activates the same edge,
+        // and the finding appears with the updated priority.
+        store
+            .conn()
+            .execute("UPDATE issues SET priority = 1 WHERE id = 'leaf'", [])
+            .unwrap();
+        let findings = low_priority_ready_blockers(&mut store).unwrap();
+        assert_eq!(
+            findings,
+            vec![finding("leaf", 1, &[("p0", &["p0", "leaf"])])],
         );
     }
 }
