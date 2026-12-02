@@ -60,6 +60,7 @@ pub use archaeology::{
     ArchaeologyBisectReport, ArchaeologyDiffReport, ArchaeologyQueryReport,
     ARCHAEOLOGY_ARTIFACT_KIND,
 };
+#[allow(unused_imports)]
 pub use attempt::{get_attempt_summary, resolve_attempt, AttemptSummary};
 pub use capabilities::generate_capabilities;
 pub use changes::{
@@ -115,6 +116,11 @@ pub use issues::{count_issues, list_issues, list_issues_with_sort};
 #[allow(unused_imports)]
 pub use issues::{create_issue, create_issue_with_unique_ref, CreateOutcome};
 pub use issues::{get_issue_by_id, latest_close_actor};
+#[allow(unused_imports)]
+pub use issues::{
+    issue_document, issue_document_with_fields, list_issues_with_sort_and_columns, load_comments,
+    load_dependencies, load_labels, to_needle_json, IssueColumnPlan,
+};
 #[allow(unused_imports)]
 pub use leases::{
     current_claim_epoch, validate_claim_epoch_for_mutation, validate_lease_for_mutation,

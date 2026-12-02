@@ -2122,7 +2122,13 @@ fn cmd_list(opts: cli::ListOptions) -> Result<()> {
     } else {
         service::ReadySort::Fifo
     };
-    let issues = service::list_issues_with_sort(
+    // A `--fields` selection is compiled into the row columns and related
+    // reads the projection actually needs (beadrs-0a13acf5): an ID-only
+    // listing runs one bounded issue query and touches no related table.
+    let column_plan = field_selection
+        .as_ref()
+        .map(|fields| service::IssueColumnPlan::for_fields(fields));
+    let issues = service::list_issues_with_sort_and_columns(
         &conn,
         status_filter,
         opts.assignee.as_deref(),
@@ -2133,6 +2139,7 @@ fn cmd_list(opts: cli::ListOptions) -> Result<()> {
         opts.all,
         opts.verbose,
         ready_sort,
+        column_plan.as_ref(),
     )?;
 
     // Output results
@@ -2141,7 +2148,12 @@ fn cmd_list(opts: cli::ListOptions) -> Result<()> {
         // so a failed lookup or serialization cannot leave a partial document.
         let mut documents = issues
             .iter()
-            .map(|issue| issue_json_document(&conn, issue, &opts.comments))
+            .map(|issue| match &field_selection {
+                Some(fields) => {
+                    service::issue_document_with_fields(&conn, issue, &opts.comments, fields)
+                }
+                None => issue_json_document(&conn, issue, &opts.comments),
+            })
             .collect::<Result<Vec<_>>>()?;
         for document in &mut documents {
             service::projection::apply_notes_mode_to_document(document, &notes_mode);
@@ -2167,7 +2179,8 @@ fn cmd_list(opts: cli::ListOptions) -> Result<()> {
             println!("No issues found.");
         } else if let Some(fields) = &field_selection {
             for issue in &issues {
-                let document = issue_json_document(&conn, issue, &opts.comments)?;
+                let document =
+                    service::issue_document_with_fields(&conn, issue, &opts.comments, fields)?;
                 for field in fields {
                     if let Some(line) = render_document_field_text(field, &document, &notes_mode) {
                         if **field == *"id" {
@@ -2294,23 +2307,7 @@ fn issue_json_document(
     issue: &model::Issue,
     comments_projection: &str,
 ) -> Result<serde_json::Value> {
-    let dependencies = load_dependencies(conn, &issue.id)?;
-    let labels = load_labels(conn, &issue.id)?;
-    let comments = load_comments(conn, &issue.id, comments_projection)?;
-    let attempts = service::get_attempt_summary(conn, &issue.id)?;
-    let closed_by = if issue.base_status == model::BaseStatus::Closed {
-        service::latest_close_actor(conn, &issue.id)?
-    } else {
-        None
-    };
-    Ok(to_needle_json(
-        issue,
-        &dependencies,
-        &labels,
-        &comments,
-        &attempts,
-        closed_by.as_deref(),
-    ))
+    service::issue_document(conn, issue, comments_projection)
 }
 
 /// Text-view headers for the cli_issue members, matching the long-standing
@@ -2948,7 +2945,7 @@ fn cmd_dep_list(opts: cli::DepListOptions) -> Result<()> {
         .ok_or_else(|| Error::not_found(format!("Issue not found: {}", opts.id)))?;
 
     // Blockers this issue depends on.
-    let blocked_by = load_dependencies(&conn, &opts.id)?;
+    let blocked_by = service::load_dependencies(&conn, &opts.id)?;
 
     // Dependents that depend on this issue as their blocker.
     let mut stmt = conn.prepare_cached(
@@ -4861,179 +4858,6 @@ fn cmd_doctor(opts: cli::DoctorOptions) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Convert an Issue to NEEDLE-compatible JSON format
-fn to_needle_json(
-    issue: &model::Issue,
-    dependencies: &[serde_json::Value],
-    labels: &[String],
-    comments: &[serde_json::Value],
-    attempts: &service::AttemptSummary,
-    closed_by: Option<&str>,
-) -> serde_json::Value {
-    let status_str = match issue.base_status {
-        model::BaseStatus::Open => "open",
-        model::BaseStatus::InProgress => "in_progress",
-        model::BaseStatus::Deferred => "deferred",
-        model::BaseStatus::Closed => "closed",
-    };
-
-    let manual_blocked = issue.manual_blocked.unwrap_or(false);
-
-    // Effective status is "blocked" when manual_blocked is true and base_status is not closed
-    let effective_status = if manual_blocked && issue.base_status != model::BaseStatus::Closed {
-        "blocked"
-    } else {
-        status_str
-    };
-
-    // Include all issue fields for complete representation
-    let mut json_obj = serde_json::json!({
-        "id": issue.id,
-        "title": issue.title,
-        "description": issue.description.as_ref().unwrap_or(&String::new()),
-        "notes": issue.notes.as_ref().unwrap_or(&String::new()),
-        "priority": issue.priority,
-        "status": status_str,
-        "manual_blocked": manual_blocked,
-        "effective_status": effective_status,
-        "assignee": issue.assignee,
-        "dependencies": dependencies,
-        "created_at": issue.created_at,
-        "updated_at": issue.updated_at,
-        "closed_at": issue.closed_at,
-        "closed_by": closed_by,
-        "close_reason": issue.close_reason,
-        "labels": labels,
-        "attempts": attempts,
-        "revision": issue.revision.unwrap_or(1)
-    });
-
-    // Add comments array (may be empty)
-    if let Some(obj) = json_obj.as_object_mut() {
-        obj.insert("comments".to_string(), serde_json::json!(comments));
-        if let Some(claim_epoch) = issue.claim_epoch {
-            obj.insert("claim_epoch".to_string(), serde_json::json!(claim_epoch));
-        }
-        if let Some(resource_keys) = issue.extensions.get("resource_keys") {
-            obj.insert("resource_keys".to_string(), resource_keys.clone());
-        }
-    }
-
-    json_obj
-}
-
-/// Load dependencies for an issue from the database
-fn load_dependencies(
-    conn: &rusqlite::Connection,
-    issue_id: &str,
-) -> Result<Vec<serde_json::Value>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT dependency.blocker_issue_id, dependency.kind, blocker.base_status
-         FROM dependencies AS dependency
-         LEFT JOIN issues AS blocker ON blocker.id = dependency.blocker_issue_id
-         WHERE dependency.blocked_issue_id = ?",
-    )?;
-
-    let deps = stmt
-        .query_map([issue_id], |row| {
-            let blocker: String = row.get(0)?;
-            let kind: String = row.get(1)?;
-            let blocker_status: Option<String> = row.get(2)?;
-            let finished = blocker_status.as_deref() == Some("closed");
-            Ok(serde_json::json!({
-                "blocker": blocker,
-                "kind": kind,
-                "blocker_status": blocker_status,
-                "finished": finished
-            }))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to load dependencies: {}", e)))?;
-
-    Ok(deps)
-}
-
-/// Load labels for an issue from the database
-fn load_labels(conn: &rusqlite::Connection, issue_id: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare_cached("SELECT label FROM labels WHERE issue_id = ?")?;
-
-    let labels = stmt
-        .query_map([issue_id], |row| row.get::<_, String>(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to load labels: {}", e)))?;
-
-    Ok(labels)
-}
-
-/// Load comments for an issue from the database based on projection level
-///
-/// projection: "none" (return empty array), "unresolved" (only unresolved), "all" (all comments)
-fn load_comments(
-    conn: &rusqlite::Connection,
-    issue_id: &str,
-    projection: &str,
-) -> Result<Vec<serde_json::Value>> {
-    let (query, include_body): (&str, bool) = match projection {
-        "none" => {
-            // For "none", return empty array immediately
-            return Ok(Vec::new());
-        }
-        "unresolved" => (
-            "SELECT id, author, body, reply_to_id,
-                    COALESCE(resolution_state, 'unresolved') AS resolution_state,
-                    created_at
-             FROM comments
-             WHERE issue_id = ? AND (resolution_state IS NULL OR resolution_state != 'resolved')
-             ORDER BY created_at ASC, id ASC",
-            true,
-        ),
-        "all" => (
-            "SELECT id, author, body, reply_to_id,
-                    COALESCE(resolution_state, 'unresolved') AS resolution_state,
-                    created_at
-             FROM comments
-             WHERE issue_id = ?
-             ORDER BY created_at ASC, id ASC",
-            true,
-        ),
-        _ => return Ok(Vec::new()), // Should never happen due to validation
-    };
-
-    let mut stmt = conn.prepare_cached(query)?;
-
-    let comments = stmt
-        .query_map([issue_id], |row| {
-            let id: String = row.get(0)?;
-            let author: String = row.get(1)?;
-            let body: String = row.get(2)?;
-            let reply_to_id: Option<String> = row.get(3)?;
-            let resolution_state: String = row.get(4)?;
-            let created_at: String = row.get(5)?;
-
-            let mut comment_obj = serde_json::json!({
-                "id": id,
-                "author": author,
-                "created_at": created_at
-            });
-
-            if include_body {
-                comment_obj["body"] = serde_json::json!(body);
-            }
-
-            if let Some(reply_id) = reply_to_id {
-                comment_obj["reply_to_id"] = serde_json::json!(reply_id);
-            }
-
-            comment_obj["resolution_state"] = serde_json::json!(resolution_state);
-
-            Ok(comment_obj)
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to load comments: {}", e)))?;
-
-    Ok(comments)
 }
 
 fn cmd_capabilities(opts: cli::CapabilitiesOptions) -> Result<()> {
