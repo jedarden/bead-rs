@@ -478,6 +478,38 @@ fn dry_run_bounds_delta_when_one_close_releases_many_existing_dependents() {
     assert!(String::from_utf8_lossy(&text.stdout).contains("2 more newly ready omitted"));
 }
 
+/// The frontier preview belongs to the dry-run contract only. A commit
+/// reports what actually happened, so neither its JSON key nor its text
+/// block may appear there, even when the commit itself moved the frontier.
+#[test]
+fn commit_report_does_not_claim_a_dry_run_frontier() {
+    let workspace = setup("r033commitno");
+    let blocker = create_issue(workspace.path(), "release me");
+    let path = write_manifest(
+        workspace.path(),
+        "release.json",
+        &format!(
+            r#"{{"manifest_version": 1, "operations": [
+                {{"op": "close", "id": "{blocker}", "reason": "done"}}
+            ]}}"#
+        ),
+    );
+
+    let (output, report) = manifest_json(workspace.path(), "commit", &path);
+    assert_exit(&output, 0, "frontier-moving commit");
+    assert_eq!(issue_count(workspace.path()), 1);
+    assert!(
+        report.get("ready_frontier").is_none(),
+        "commit JSON must not carry the dry-run frontier preview: {report}"
+    );
+
+    let text = manifest(workspace.path(), "commit", &path);
+    assert_exit(&text, 0, "commit text");
+    let display = String::from_utf8_lossy(&text.stdout);
+    assert!(!display.contains("ready frontier"), "{display}");
+    assert!(!display.contains("newly ready"), "{display}");
+}
+
 /// A dry-run executes the real transaction, so it fails exactly where a
 /// commit would fail -- against the same guards, with the failing
 /// operation's position prepended.
