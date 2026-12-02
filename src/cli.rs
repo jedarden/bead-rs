@@ -439,6 +439,35 @@ empty but open beads exist, and attach the output to a diagnostic bead."
     )]
     AnalyzeExclusion(AnalyzeExclusionOptions),
 
+    /// Report ready prerequisites that delay urgent open P0 beads
+    #[command(
+        about = "Report priority inversions on the ready frontier",
+        long_about = "Report ready prerequisites whose declared priority is numerically higher
+(worse) than the open P0 beads they actively block.
+
+The ready frontier orders lower-priority work behind any equal-or-better
+bead, so a claimable prerequisite that carries a worse priority than the
+urgent bead waiting on it inverts the intent of the urgent bead's priority:
+the P0 work waits even though its blocker could be claimed right now.
+
+For each such prerequisite the report shows it once with its declared
+priority, every affected open P0 dependent, and the complete active
+blocking path each dependent waits through. Only active 'blocks' edges are
+traversed: closed prerequisites, inactive conditional edges, and
+informational edges (relates_to, verifies) never appear.
+
+The report is read-only and deterministic: identical store state always
+produces identical output, and no priority is ever changed. Reprioritizing
+the offending prerequisite stays with the operator.
+
+EXAMPLES:
+  bead analyze-priority-inversions          # Human-readable report
+  bead analyze-priority-inversions --json   # Machine-readable JSON output
+
+An empty report means no ready prerequisite delays an open P0 bead."
+    )]
+    AnalyzePriorityInversions(AnalyzePriorityInversionsOptions),
+
     Compare(CompareOptions),
 
     /// Manage structured bead data
@@ -3307,6 +3336,19 @@ pub struct AnalyzeExclusionOptions {
     /// Suppress auto-checkpoint publication for this invocation
     #[arg(long)]
     pub no_auto_flush: bool,
+}
+
+/// Options for analyze-priority-inversions command
+#[derive(Parser, Debug)]
+#[command(
+    about = "Report priority inversions on the ready frontier",
+    long_about = "Report ready prerequisites whose declared priority is numerically higher \
+(worse) than the open P0 beads they actively block."
+)]
+pub struct AnalyzePriorityInversionsOptions {
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Cross-profile semantic comparison (R020)

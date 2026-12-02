@@ -74,6 +74,8 @@ fn policy(command: &Command) -> Option<bool> {
         }
         Command::Watchdog(opts) => (!opts.dry_run).then_some(true),
         Command::AnalyzeExclusion(opts) => opts.attach.is_some().then_some(true),
+        // The inversion report only reads; it never attaches or reprioritizes.
+        Command::AnalyzePriorityInversions(_) => None,
         Command::List(_)
         | Command::Show(_)
         | Command::Ready(_)

@@ -431,6 +431,7 @@ fn canonical_request(command: &Command) -> Option<CanonicalRequest<'_>> {
         | Command::Why(_)
         | Command::Compare(_)
         | Command::Policy(_)
+        | Command::AnalyzePriorityInversions(_)
         | Command::Watchdog(_) => None,
     }
 }

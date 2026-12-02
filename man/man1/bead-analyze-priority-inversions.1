@@ -1,0 +1,38 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH "bead analyze-priority-inversions" 1  "bead analyze-priority-inversions " 
+.SH NAME
+bead analyze\-priority\-inversions \- Report priority inversions on the ready frontier
+.SH SYNOPSIS
+\fBbead analyze\-priority\-inversions\fR [\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Report ready prerequisites whose declared priority is numerically higher
+(worse) than the open P0 beads they actively block.
+.PP
+The ready frontier orders lower\-priority work behind any equal\-or\-better
+bead, so a claimable prerequisite that carries a worse priority than the
+urgent bead waiting on it inverts the intent of the urgent bead\*(Aqs priority:
+the P0 work waits even though its blocker could be claimed right now.
+.PP
+For each such prerequisite the report shows it once with its declared
+priority, every affected open P0 dependent, and the complete active
+blocking path each dependent waits through. Only active \*(Aqblocks\*(Aq edges are
+traversed: closed prerequisites, inactive conditional edges, and
+informational edges (relates_to, verifies) never appear.
+.PP
+The report is read\-only and deterministic: identical store state always
+produces identical output, and no priority is ever changed. Reprioritizing
+the offending prerequisite stays with the operator.
+.PP
+EXAMPLES:
+  bead analyze\-priority\-inversions          # Human\-readable report
+  bead analyze\-priority\-inversions \-\-json   # Machine\-readable JSON output
+.PP
+An empty report means no ready prerequisite delays an open P0 bead.
+.SH OPTIONS
+.TP
+\fB\-\-json\fR
+Output in JSON format
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)

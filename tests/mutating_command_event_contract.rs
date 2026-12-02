@@ -729,6 +729,12 @@ fn registry() -> Vec<RegisteredCommand> {
             invoke: |_| vec!["analyze-exclusion".into(), "--json".into()],
         },
         RegisteredCommand {
+            path: "bead analyze-priority-inversions",
+            class: NonMutating,
+            reason: "read-only report of ready prerequisites delaying urgent open P0 beads",
+            invoke: |_| vec!["analyze-priority-inversions".into(), "--json".into()],
+        },
+        RegisteredCommand {
             path: "bead show",
             class: NonMutating,
             reason: "read-only inspection of one issue",

@@ -946,6 +946,9 @@ fn dispatch_command(cli: Cli) -> Result<bool> {
         Command::Data(opts) => cmd_data(opts).map(|_| false),
         Command::Why(opts) => cmd_why(opts).map(|_| false),
         Command::AnalyzeExclusion(opts) => cmd_analyze_exclusion(opts).map(|_| true),
+        Command::AnalyzePriorityInversions(opts) => {
+            cmd_analyze_priority_inversions(opts).map(|_| false)
+        }
         Command::Compare(opts) => cmd_compare(opts).map(|_| false),
         Command::Recurrence(opts) => cmd_recurrence(opts).map(|_| false),
         Command::Policy(opts) => cmd_policy(opts).map(|_| false),
@@ -5964,6 +5967,72 @@ fn print_human_readable_exclusion_analysis(analysis: &service::ExclusionAnalysis
         );
         println!("  No work is claimable. Use 'bead analyze-exclusion' to diagnose why.");
     }
+}
+
+/// Renders the read-only priority inversion report.
+///
+/// Purely read-only: the analysis walks the store's own connections and
+/// appends no events, mutates no rows, and publishes no checkpoint, so the
+/// command never opens a publication probe of its own.
+fn cmd_analyze_priority_inversions(opts: cli::AnalyzePriorityInversionsOptions) -> Result<()> {
+    // Discover workspace
+    let config = store::WorkspaceConfig::discover()?
+        .ok_or_else(|| Error::workspace("No workspace found. Run `bead init` first."))?;
+
+    let db_path = config.database_path();
+    let conn = store::open_configured_connection(&db_path)
+        .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to open database: {}", e)))?;
+
+    // Create store wrapper
+    let mut store = store::SqliteStore::from_conn(conn);
+
+    // Run the read-only analysis
+    let findings = service::low_priority_ready_blockers(&mut store)?;
+
+    if opts.json {
+        let output = serde_json::to_string_pretty(&findings).map_err(|e| {
+            Error::Internal(anyhow::anyhow!(
+                "Failed to serialize priority inversion report: {}",
+                e
+            ))
+        })?;
+        println!("{}", output);
+    } else {
+        print_human_readable_priority_inversions(&findings);
+    }
+
+    Ok(())
+}
+
+fn print_human_readable_priority_inversions(findings: &[service::LowPriorityBlockerFinding]) {
+    if findings.is_empty() {
+        println!("No priority inversions: no ready prerequisite delays an open P0 bead.");
+        return;
+    }
+
+    println!("=== Priority Inversion Report ===");
+    println!();
+    for finding in findings {
+        println!(
+            "**{} (P{})** is ready now but delays {} open P0 bead(s):",
+            finding.prerequisite_id,
+            finding.prerequisite_priority,
+            finding.affected.len()
+        );
+        for affected in &finding.affected {
+            println!(
+                "  - {} (P0) waits through: {}",
+                affected.dependent_id,
+                affected.path.join(" -> ")
+            );
+        }
+        println!();
+    }
+    println!(
+        "{} inversion(s) found. Priorities are unchanged; raising a \
+         prerequisite's priority is the operator's decision.",
+        findings.len()
+    );
 }
 
 fn cmd_compare(opts: cli::CompareOptions) -> Result<()> {

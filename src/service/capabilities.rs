@@ -279,6 +279,7 @@ pub fn generate_capabilities_with_secret_mode(
         schemas: crate::service::schema::schema_catalog()?,
         // All public root commands in alphabetical order
         commands: vec![
+            "analyze-priority-inversions".to_string(),
             "analyze-exclusion".to_string(),
             "capabilities".to_string(),
             "changes".to_string(),

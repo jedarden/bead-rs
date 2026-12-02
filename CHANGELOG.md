@@ -42,6 +42,13 @@ All notable changes to bead-rs are documented in this file.
   dependent with its full active path; a closed or non-ready prerequisite
   and an inactive path yield nothing. Reporting is read-only —
   reprioritization stays with the operator.
+- Priority inversion report on the CLI: `bead analyze-priority-inversions`
+  renders `low_priority_ready_blockers` as a deterministic, read-only
+  report (human-readable, or machine-readable with `--json`). Each ready
+  lower-priority prerequisite appears once with its declared priority,
+  every affected open P0 dependent, and the complete active blocking path
+  that dependent waits through; closed prerequisites never appear. No
+  priority is ever changed.
 
 Publication and lab/codinghome installation remain gated on exact-source,
 candidate and fleet evidence. This entry is not a release receipt. Historical
