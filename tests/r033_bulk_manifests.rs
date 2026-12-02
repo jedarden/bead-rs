@@ -400,6 +400,21 @@ fn dry_run_shows_when_a_missing_edge_exposes_new_work() {
         serde_json::json!(["$blocker", "$dependent"])
     );
 
+    // The missing-edge clause is a text-preview requirement: the dependent
+    // must be visibly marked newly ready in the human-readable output, not
+    // only present in the JSON contract.
+    let text_without_edge = manifest(workspace.path(), "dry-run", &without_edge);
+    assert_exit(&text_without_edge, 0, "text preview without edge");
+    let missing_edge_display = String::from_utf8_lossy(&text_without_edge.stdout);
+    assert!(
+        missing_edge_display.contains("ready frontier: 0 before, 2 after"),
+        "{missing_edge_display}"
+    );
+    assert!(
+        missing_edge_display.contains("  + $dependent"),
+        "{missing_edge_display}"
+    );
+
     let with_edge = write_manifest(
         workspace.path(),
         "with-edge.json",
