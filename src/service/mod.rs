@@ -160,4 +160,12 @@ pub use why::{explain_why, WhyExplanation};
 pub mod policy;
 #[allow(unused_imports)]
 pub use policy::{FindingCategory, FindingSeverity, PolicyDiagnosticStatus, PolicyDiagnostics};
+// The active-prerequisite traversal is public library API for later
+// analysis consumers; the binary does not call it yet, and the bin's own
+// `mod service` copy would otherwise flag every item as dead — the same
+// module-level allowance `mod profile` and `mod scan` get in main.rs.
+#[allow(dead_code)]
+pub mod prerequisites;
+#[allow(unused_imports)]
+pub use prerequisites::{active_prerequisite_paths, PrerequisitePath};
 pub mod projection;

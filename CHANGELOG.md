@@ -27,6 +27,13 @@ All notable changes to bead-rs are documented in this file.
   under V2 while the default contract keeps accepting it for existing
   clients, `total_available` is clamped at zero under both, and negative
   sequences are rejected under both.
+- Active prerequisite path traversal: `active_prerequisite_paths` walks the
+  active `blocks` edges behind every open P0 bead and reports each
+  unfinished blocking chain as full bead-ID paths. Closed prerequisites end
+  their chain, conditional edges whose condition currently evaluates false
+  are skipped through the existing condition evaluation, informational and
+  verification edges are never traversed, and an on-path set terminates the
+  walk on an unexpected cycle in a restored or imported store.
 
 Publication and lab/codinghome installation remain gated on exact-source,
 candidate and fleet evidence. This entry is not a release receipt. Historical
