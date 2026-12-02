@@ -484,6 +484,8 @@ fn dry_run_bounds_delta_when_one_close_releases_many_existing_dependents() {
 #[test]
 fn dry_run_fails_exactly_where_commit_would_fail() {
     let workspace = setup("r033fail");
+    let events_before = event_count(workspace.path());
+    let checkpoint_before = snapshot_checkpoint(workspace.path());
 
     // A real ID that does not exist fails at its operation's position with
     // the command's not-found error, not malformed input.
@@ -500,6 +502,16 @@ fn dry_run_fails_exactly_where_commit_would_fail() {
     assert_stderr_contains(&output, "operation 1 (close)", "not-found context");
     assert_stderr_contains(&output, "r033fail-deadbeef", "not-found names the id");
     assert_eq!(issue_count(workspace.path()), 0, "nothing survived");
+    assert_eq!(
+        event_count(workspace.path()),
+        events_before,
+        "a failed dry-run leaves no event behind"
+    );
+    assert_eq!(
+        snapshot_checkpoint(workspace.path()),
+        checkpoint_before,
+        "a failed dry-run publishes no checkpoint generation"
+    );
 
     // A blocks cycle formed inside one manifest is caught at the second
     // edge: cycle detection sees edges earlier operations added.
@@ -518,6 +530,8 @@ fn dry_run_fails_exactly_where_commit_would_fail() {
     assert_stderr_contains(&output, "cycle", "cycle refusal");
     assert_stderr_contains(&output, "operation 3 (dep_add)", "cycle position");
     assert_eq!(issue_count(workspace.path()), 0);
+    assert_eq!(event_count(workspace.path()), events_before);
+    assert_eq!(snapshot_checkpoint(workspace.path()), checkpoint_before);
 }
 
 /// A commit is all-or-none: an operation that fails at its position rolls
