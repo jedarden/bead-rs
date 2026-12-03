@@ -937,5 +937,264 @@ mod tests {
             let sequences: Vec<i64> = feed.mutations.iter().map(|m| m.sequence).collect();
             assert_eq!(sequences, (1..=203).collect::<Vec<i64>>());
         }
+
+        /// One attempt at `PRAGMA wal_checkpoint(TRUNCATE)`, classified.
+        ///
+        /// `Ok(true)` = the checkpoint ran to completion (and a TRUNCATE
+        /// checkpoint ends by emptying the WAL). `Ok(false)` = SQLite refused
+        /// it because some connection still holds the WAL open - both of its
+        /// answers for that (a `busy=1` result row, and a `SQLITE_BUSY` error
+        /// after the busy handler expires) map here. Anything else is a hard
+        /// error.
+        fn checkpoint_truncate_completed(
+            conn: &rusqlite::Connection,
+        ) -> Result<bool, rusqlite::Error> {
+            match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            }) {
+                Ok(busy) => Ok(busy == 0),
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                    Ok(false)
+                }
+                Err(e) => Err(e),
+            }
+        }
+
+        /// Slow-consumer WAL regression test for the change-feed read
+        /// snapshot (the guarantee added by 0102fc97): the read transaction
+        /// opened by `get_changes_since` is dropped before `decode_event_rows`
+        /// runs, so neither decoding nor later consumer work on the returned
+        /// batch pins old WAL pages against `PRAGMA wal_checkpoint(TRUNCATE)`.
+        ///
+        /// Mechanism that makes this fail under the pre-fix structure: before
+        /// 0102fc97 the rows were decoded by `serde_json::from_str` inside the
+        /// `query_map` closure while the SELECT cursor was still stepping, so
+        /// the connection's read snapshot stayed open for the whole decode. A
+        /// TRUNCATE checkpoint must wait for every open read snapshot - while
+        /// one is held it answers busy and cannot truncate - so under the
+        /// pre-fix structure the writer can only complete its checkpoint after
+        /// `get_changes_since` has returned, by which point `reader_in_call`
+        /// is already false: `in_call_success` can never be set and the
+        /// assertion below fires. The same holds for any structure that keeps
+        /// the snapshot alive past decoding into consumer work: the writer
+        /// stays blocked and `consumer_success` can never be set while the
+        /// consumer still holds the batch.
+        ///
+        /// A sensitivity precondition proves the signal channel itself before
+        /// it is relied on: a manually held read snapshot blocks the writer's
+        /// TRUNCATE checkpoint and ending the same snapshot unblocks the
+        /// identical checkpoint. Without that check a green run could be
+        /// vacuous (e.g. if the database silently came up in a non-WAL journal
+        /// mode, every checkpoint would trivially succeed).
+        #[test]
+        fn slow_consumer_batch_does_not_pin_the_wal() {
+            use std::time::Instant;
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let db_path = dir.path().join("beads.db");
+            let wal_path = dir.path().join("beads.db-wal");
+
+            let writer = rusqlite::Connection::open(&db_path).unwrap();
+            // A short busy timeout bounds how long a refused checkpoint
+            // attempt takes, so refusals are sampled tightly and a refusal
+            // observed during the fetch phase cannot silently overlap the
+            // decode phase.
+            writer.busy_timeout(Duration::from_millis(5)).unwrap();
+            let journal_mode: String = writer
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                journal_mode, "wal",
+                "the WAL regression test needs WAL mode"
+            );
+            writer.execute_batch("PRAGMA synchronous = OFF").unwrap();
+            // Keep every checkpoint in this test explicit. With the default
+            // wal_autocheckpoint the seed commit below would passively
+            // checkpoint itself at commit (its frame count far exceeds the
+            // 1000-page default), leaving the WAL logically empty; a TRUNCATE
+            // checkpoint with nothing to truncate answers (0, 0, 0) without
+            // consulting reader locks at all, so a held snapshot would block
+            // nothing and the whole test would be vacuous.
+            writer
+                .execute_batch("PRAGMA wal_autocheckpoint = 0")
+                .unwrap();
+            crate::store::migrations::apply_migrations(&writer).unwrap();
+            writer
+                .execute(
+                    "INSERT INTO workspace (id, uuid, prefix, layout_version, created_at)
+                     VALUES (1, 'test-uuid', 'bd', 1, '2026-12-01T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+
+            let reader = rusqlite::Connection::open(&db_path).unwrap();
+            reader.busy_timeout(Duration::from_secs(5)).unwrap();
+
+            // Seed one large batch in a single transaction. The point of the
+            // size is the decode window: decoding 6000 records of ~4KB JSON
+            // takes orders of magnitude longer than the writer's attempt
+            // cycle, so "the writer completed a checkpoint while the reader
+            // was still decoding" is a wide, reliably observable interval.
+            let seeded: i64 = 6000;
+            {
+                let seed = writer.unchecked_transaction().unwrap();
+                for seq in 1..=seeded {
+                    seed.execute(
+                        "INSERT INTO events (sequence, kind, actor, time, detail)
+                         VALUES (?1, 'updated', 'test-actor', '2026-12-01T00:00:00Z', ?2)",
+                        rusqlite::params![
+                            seq,
+                            format!("{{\"n\":{seq},\"pad\":\"{}\"}}", "x".repeat(3800))
+                        ],
+                    )
+                    .unwrap();
+                }
+                seed.commit().unwrap();
+            }
+
+            // Sensitivity precondition: an open read snapshot blocks a
+            // TRUNCATE checkpoint, and ending the same snapshot unblocks the
+            // identical checkpoint on the same writer.
+            let held = reader.unchecked_transaction().unwrap();
+            let held_rows: i64 = held
+                .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(held_rows, seeded);
+            assert!(
+                !checkpoint_truncate_completed(&writer).unwrap(),
+                "an open read snapshot must block a TRUNCATE checkpoint"
+            );
+            drop(held);
+            assert!(
+                checkpoint_truncate_completed(&writer).unwrap(),
+                "ending the read snapshot must unblock the TRUNCATE checkpoint"
+            );
+            assert!(
+                !wal_path.exists() || wal_path.metadata().unwrap().len() == 0,
+                "a completed TRUNCATE checkpoint must leave an empty WAL"
+            );
+
+            let reader_in_call = Arc::new(AtomicBool::new(false));
+            let consumer_holding = Arc::new(AtomicBool::new(false));
+            let in_call_success = Arc::new(AtomicBool::new(false));
+            let consumer_success = Arc::new(AtomicBool::new(false));
+
+            // Concurrent writer: appends events (never blocked by a reader
+            // snapshot in WAL mode) and keeps trying to truncate the WAL,
+            // recording what it observed around each completion.
+            let handle = {
+                let done = Arc::new(AtomicBool::new(false));
+                let reader_in_call = Arc::clone(&reader_in_call);
+                let consumer_holding = Arc::clone(&consumer_holding);
+                let in_call_success = Arc::clone(&in_call_success);
+                let consumer_success = Arc::clone(&consumer_success);
+                std::thread::spawn(move || {
+                    let _done_on_any_exit = WriterDone(done);
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    let mut appended = seeded;
+                    // Set once a checkpoint attempt was refused while the
+                    // reader was inside its call: that same call has then
+                    // demonstrably held the snapshot, so a later completion
+                    // while it is still inside can only mean the snapshot was
+                    // released mid-call.
+                    let mut refused_during_call = false;
+                    while Instant::now() < deadline {
+                        // Both observations below are one-shot proofs; once
+                        // both have landed, stop generating WAL frames so the
+                        // test does not idle out the deadline in the join.
+                        if in_call_success.load(Ordering::Acquire)
+                            && consumer_success.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        appended += 1;
+                        writer
+                            .execute(
+                                "INSERT INTO events (sequence, kind, actor, time, detail)
+                                 VALUES (?1, 'updated', 'test-actor', '2026-12-01T00:00:00Z', ?2)",
+                                rusqlite::params![appended, format!("{{\"w\":{appended}}}")],
+                            )
+                            .unwrap();
+                        match checkpoint_truncate_completed(&writer) {
+                            Ok(false) => {
+                                if reader_in_call.load(Ordering::Acquire) {
+                                    refused_during_call = true;
+                                }
+                            }
+                            Ok(true) => {
+                                if reader_in_call.load(Ordering::Acquire) && refused_during_call {
+                                    in_call_success.store(true, Ordering::Release);
+                                }
+                                refused_during_call = false;
+                                if consumer_holding.load(Ordering::Acquire) {
+                                    consumer_success.store(true, Ordering::Release);
+                                }
+                            }
+                            Err(e) => panic!("writer checkpoint attempt failed: {e}"),
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            };
+
+            // Phase A - fetch: the reader enters `get_changes_since` while
+            // the writer keeps checkpointing; the call spans the row fetch
+            // and the decode of the whole batch.
+            reader_in_call.store(true, Ordering::Release);
+            let feed = get_changes_since(&reader, &Cursor::at_sequence(0)).unwrap();
+            reader_in_call.store(false, Ordering::Release);
+            consumer_holding.store(true, Ordering::Release);
+
+            // The fetched batch must be the whole seeded stream: one decoded
+            // record per row, every sequence at or below the advertised
+            // watermark.
+            assert!(
+                feed.snapshot.max_sequence >= seeded,
+                "the seeded batch must be visible: watermark {}",
+                feed.snapshot.max_sequence
+            );
+            assert_eq!(
+                feed.returned_count, feed.snapshot.max_sequence as usize,
+                "the batch must decode every row up to the advertised watermark"
+            );
+            assert!(!feed.has_gaps);
+            let sequences: Vec<i64> = feed.mutations.iter().map(|m| m.sequence).collect();
+            assert_eq!(
+                sequences,
+                (1..=feed.snapshot.max_sequence).collect::<Vec<i64>>()
+            );
+
+            // Phase B - slow consumer: keep holding the fetched batch and
+            // work on it (re-serializing every detail, no database access)
+            // until the writer has completed a checkpoint against it. At
+            // least one full pass always runs: the writer may satisfy the
+            // checkpoint before the loop is even entered, and that still
+            // counts - the batch is held and in use the whole time.
+            let mut passes = 0usize;
+            let mut consumer_bytes = 0usize;
+            loop {
+                for mutation in &feed.mutations {
+                    consumer_bytes += serde_json::to_string(&mutation.detail).unwrap().len();
+                }
+                passes += 1;
+                if consumer_success.load(Ordering::Acquire) || passes >= 20 {
+                    break;
+                }
+            }
+            assert!(consumer_bytes > 0);
+            assert!(
+                consumer_success.load(Ordering::Acquire),
+                "a concurrent writer must be able to complete wal_checkpoint(TRUNCATE) \
+                 while the consumer still holds and works on the fetched batch"
+            );
+            assert!(
+                in_call_success.load(Ordering::Acquire),
+                "a concurrent writer must be able to complete wal_checkpoint(TRUNCATE) \
+                 while get_changes_since is still decoding the batch - the read \
+                 transaction must be dropped before decode_event_rows"
+            );
+
+            handle.join().unwrap();
+        }
     }
 }
