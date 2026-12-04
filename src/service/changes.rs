@@ -586,7 +586,9 @@ mod tests {
 
     mod feed {
         use super::*;
+        use std::cell::RefCell;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
         use std::sync::Arc;
         use std::time::Duration;
 
@@ -936,6 +938,190 @@ mod tests {
             assert!(!feed.has_gaps);
             let sequences: Vec<i64> = feed.mutations.iter().map(|m| m.sequence).collect();
             assert_eq!(sequences, (1..=203).collect::<Vec<i64>>());
+        }
+
+        // SQLite invokes a statement trace on the connection's calling thread.
+        // A thread-local gate lets this test commit a writer batch at a precise
+        // point in the reader's call without changing production code.
+        struct ReadGate {
+            statement: &'static str,
+            resume_writer: mpsc::Sender<()>,
+            writer_done: mpsc::Receiver<()>,
+        }
+
+        struct ReadPhase {
+            statement: &'static str,
+            appended: &'static [i64],
+            expected_max: i64,
+            expected_gaps: bool,
+            expected_rows: &'static [i64],
+        }
+
+        thread_local! {
+            static READ_GATE: RefCell<Option<ReadGate>> = const { RefCell::new(None) };
+        }
+
+        fn commit_writer_at_statement(event: rusqlite::trace::TraceEvent<'_>) {
+            if let rusqlite::trace::TraceEvent::Stmt(stmt, _) = event {
+                READ_GATE.with(|slot| {
+                    let matches = slot
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|gate| stmt.sql().contains(gate.statement));
+                    if matches {
+                        let gate = slot.borrow_mut().take().unwrap();
+                        gate.resume_writer.send(()).unwrap();
+                        gate.writer_done
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                });
+            }
+        }
+
+        /// A writer commits at several statement boundaries on the same WAL
+        /// database. The count and rows must describe the advertised snapshot,
+        /// even when the writer adds or fills a gap during the read.
+        #[test]
+        fn concurrent_writer_preserves_change_feed_watermark_and_gap_metadata() {
+            use rusqlite::trace::TraceEventCodes;
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let db_path = dir.path().join("beads.db");
+            let seed = rusqlite::Connection::open(&db_path).unwrap();
+            let journal_mode: String = seed
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(journal_mode, "wal");
+            crate::store::migrations::apply_migrations(&seed).unwrap();
+            seed.execute(
+                "INSERT INTO workspace (id, uuid, prefix, layout_version, created_at)
+                 VALUES (1, 'test-uuid', 'bd', 1, '2026-12-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            for sequence in 1..=3 {
+                insert_event(&seed, sequence);
+            }
+            drop(seed);
+
+            let reader = rusqlite::Connection::open(&db_path).unwrap();
+            reader.busy_timeout(Duration::from_secs(5)).unwrap();
+            reader.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(commit_writer_at_statement),
+            );
+
+            // The first two commits happen after the watermark is read. The
+            // third precedes it. The fourth leaves a gap; the fifth fills
+            // that gap after gap detection but before row fetching.
+            let phases = [
+                ReadPhase {
+                    statement: "SELECT COUNT(*) FROM events",
+                    appended: &[4, 5],
+                    expected_max: 3,
+                    expected_gaps: false,
+                    expected_rows: &[1, 2, 3],
+                },
+                ReadPhase {
+                    statement: "SELECT sequence, issue_id",
+                    appended: &[6, 8],
+                    expected_max: 5,
+                    expected_gaps: false,
+                    expected_rows: &[1, 2, 3, 4, 5],
+                },
+                ReadPhase {
+                    statement: "SELECT uuid FROM workspace",
+                    appended: &[7, 9],
+                    expected_max: 9,
+                    expected_gaps: false,
+                    expected_rows: &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+                },
+                ReadPhase {
+                    statement: "SELECT COUNT(*) FROM events",
+                    appended: &[10, 12],
+                    expected_max: 9,
+                    expected_gaps: false,
+                    expected_rows: &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+                },
+                ReadPhase {
+                    statement: "SELECT sequence, issue_id",
+                    appended: &[11, 13],
+                    expected_max: 12,
+                    expected_gaps: true,
+                    expected_rows: &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12],
+                },
+            ];
+
+            for (phase, scenario) in phases.into_iter().enumerate() {
+                let writer = rusqlite::Connection::open(&db_path).unwrap();
+                writer.busy_timeout(Duration::from_secs(5)).unwrap();
+                let (resume_writer, writer_may_run) = mpsc::channel();
+                let (writer_finished, writer_done) = mpsc::channel();
+                let appended = scenario.appended;
+                let handle = std::thread::spawn(move || {
+                    writer_may_run.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let tx = writer.unchecked_transaction().unwrap();
+                    for sequence in appended {
+                        insert_event(&tx, *sequence);
+                    }
+                    tx.commit().unwrap();
+                    writer_finished.send(()).unwrap();
+                });
+
+                READ_GATE.with(|slot| {
+                    assert!(slot.borrow().is_none());
+                    *slot.borrow_mut() = Some(ReadGate {
+                        statement: scenario.statement,
+                        resume_writer,
+                        writer_done,
+                    });
+                });
+                let feed = get_changes_since_with_contract(
+                    &reader,
+                    &Cursor::at_beginning(),
+                    CursorContract::V2,
+                )
+                .unwrap();
+                assert!(
+                    READ_GATE.with(|slot| slot.borrow().is_none()),
+                    "phase {phase}: the reader did not reach the trace gate"
+                );
+                handle.join().unwrap();
+
+                let sequences: Vec<i64> = feed.mutations.iter().map(|m| m.sequence).collect();
+                assert_eq!(
+                    feed.snapshot.max_sequence, scenario.expected_max,
+                    "phase {phase}"
+                );
+                assert_eq!(feed.total_available, scenario.expected_max, "phase {phase}");
+                assert_eq!(feed.has_gaps, scenario.expected_gaps, "phase {phase}");
+                assert_eq!(
+                    feed.returned_count,
+                    scenario.expected_rows.len(),
+                    "phase {phase}"
+                );
+                assert_eq!(sequences, scenario.expected_rows, "phase {phase}");
+                assert!(
+                    sequences
+                        .iter()
+                        .all(|sequence| *sequence <= scenario.expected_max),
+                    "phase {phase}: a row escaped the advertised watermark"
+                );
+
+                // This separate read sees the writer's newly committed rows.
+                // It checks the explicit upper bound even when a transaction
+                // alone would have hidden those rows during the feed call.
+                let capped_rows =
+                    read_event_rows_capped(&reader, 0, scenario.expected_max).unwrap();
+                assert!(
+                    capped_rows
+                        .iter()
+                        .all(|row| row.sequence <= scenario.expected_max),
+                    "phase {phase}: the row query ignored the watermark cap"
+                );
+            }
+            reader.trace_v2(TraceEventCodes::empty(), None);
         }
 
         /// One attempt at `PRAGMA wal_checkpoint(TRUNCATE)`, classified.
