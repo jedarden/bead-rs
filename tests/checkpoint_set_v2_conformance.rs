@@ -760,6 +760,7 @@ fn tail_seal_and_immutability(out_of_band: Option<&OutOfBandChange>) {
         }
     }
     let sealed_after = sealed_after.expect("tail never sealed past SEG_SEAL");
+    assert_retained_generations_restore(workspace);
 
     let manifest = current_manifest(workspace);
     let sealed: Vec<(String, String, u64)> = manifest["segments"]
@@ -838,6 +839,86 @@ fn tail_seal_and_immutability(out_of_band: Option<&OutOfBandChange>) {
 #[test]
 fn set_v2_oversize_record_once_cost() {
     run_scenario("set-v2-oversize-record-once-cost", None);
+}
+
+#[test]
+fn set_v2_retains_oversize_records_through_replacement_and_seal() {
+    let fixture = fixture_with_issues(1, "oversize retention");
+    let workspace = fixture.path();
+    let checkpoint = workspace.join(".beads/checkpoint");
+    let subject = &live_issue_ids(workspace)[0];
+    let db = rusqlite::Connection::open(workspace.join(".beads/beads.db")).unwrap();
+    let enlarge_latest_event = |label| {
+        let detail = json!({"fixture": filler(label, 80 * 1024)}).to_string();
+        db.execute(
+            "UPDATE events SET detail = ?1 WHERE sequence = (SELECT MAX(sequence) FROM events)",
+            [detail],
+        )
+        .unwrap();
+    };
+    let referenced_record = |row: &Value| {
+        let body = fs::read_to_string(checkpoint.join(row["path"].as_str().unwrap())).unwrap();
+        body.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|record| record["ref"] == true)
+            .unwrap()["path"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    set_notes_via_stdin(workspace, subject, &filler("previous issue", 80 * 1024));
+    enlarge_latest_event("first event");
+    flush_ok(workspace);
+    let mut manifest = current_manifest(workspace);
+    let old_issue = referenced_record(&issue_shards(&manifest)[0]);
+    let old_event = referenced_record(&manifest["tail"]);
+    assert!(checkpoint.join(&old_issue).is_file() && checkpoint.join(&old_event).is_file());
+
+    // Older v2 writers omitted the per-artifact oversize hint.
+    for key in ["shards", "segments"] {
+        for row in manifest[key].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("has_oversize_records");
+        }
+    }
+    manifest["tail"]
+        .as_object_mut()
+        .unwrap()
+        .remove("has_oversize_records");
+    let mut pointer = read_pointer(workspace);
+    let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    pointer["active_root"]["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+    fs::write(
+        checkpoint.join(pointer["active_root"]["path"].as_str().unwrap()),
+        bytes,
+    )
+    .unwrap();
+    fs::write(
+        checkpoint.join("current.json"),
+        serde_json::to_vec_pretty(&pointer).unwrap(),
+    )
+    .unwrap();
+
+    set_notes(workspace, subject, "short replacement");
+    enlarge_latest_event("second event");
+    flush_ok(workspace);
+    let manifest = current_manifest(workspace);
+    assert!(manifest["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["has_oversize_records"] == true));
+    assert!(checkpoint.join(&old_issue).is_file());
+    assert!(checkpoint.join(&old_event).is_file());
+    assert_retained_generations_restore(workspace);
+
+    for label in ["third update", "fourth update"] {
+        set_notes(workspace, subject, label);
+        flush_ok(workspace);
+        assert!(!checkpoint.join(&old_issue).exists());
+        assert!(checkpoint.join(&old_event).is_file());
+        assert_retained_generations_restore(workspace);
+    }
 }
 
 fn oversize_record_once_cost(out_of_band: Option<&OutOfBandChange>) {
@@ -1157,7 +1238,7 @@ fn set_v2_crash_ordering() {
         // The tail row verifies against the live tail bytes.
         let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
         if let Some(tail) = manifest.get("tail").filter(|t| !t.is_null()) {
-            let tail_bytes = fs::read(checkpoint_dir.join("set/tail.jsonl")).unwrap();
+            let tail_bytes = fs::read(checkpoint_dir.join(tail["path"].as_str().unwrap())).unwrap();
             assert_eq!(
                 format!("{:x}", Sha256::digest(&tail_bytes)),
                 tail["sha256"].as_str().unwrap(),
@@ -1166,9 +1247,8 @@ fn set_v2_crash_ordering() {
         }
     }
 
-    // Sealed-tail removal is idempotent: after a seal, a repeated
-    // publication leaves one complete generation, one tail, and no
-    // duplicate sealed digests.
+    // Repeating a publication after a seal leaves one open tail in the
+    // manifest and no duplicate sealed digests.
     //
     // An update event is a ~330-byte marker — the changed-notes payload
     // lives in the issue shard, not the event — so reaching the 64 KiB
@@ -1176,9 +1256,12 @@ fn set_v2_crash_ordering() {
     // handful the 2.2 KiB fillers suggest (same shape as the tail-seal
     // scenario's 240-round budget). Each round captures the outgoing
     // tail's bytes: the publication that finally crosses SEG_SEAL must
-    // seal exactly those bytes under their content address (spec 6.2
-    // renames the tail; 7.4 step 4 removes the sealed tail's old file).
-    let mut old_tail_sha = sha256_file(&checkpoint_dir.join("set/tail.jsonl"));
+    // seal exactly those bytes under their content address (spec 6.2).
+    let tail_sha = || {
+        let manifest = current_manifest(workspace);
+        sha256_file(&checkpoint_dir.join(manifest["tail"]["path"].as_str().unwrap()))
+    };
+    let mut old_tail_sha = tail_sha();
     let mut sealed = false;
     for round in 0..240 {
         set_notes(
@@ -1223,7 +1306,7 @@ fn set_v2_crash_ordering() {
         // The next round's outgoing tail: what its first flush will seal
         // if this round's appends left it under SEG_SEAL and the next one
         // crosses.
-        old_tail_sha = sha256_file(&checkpoint_dir.join("set/tail.jsonl"));
+        old_tail_sha = tail_sha();
     }
     assert!(sealed, "tail never sealed during the idempotency probe");
 }
@@ -1444,6 +1527,133 @@ fn restore_generation_fresh(workspace: &Path, pointer: &str, generation: &str) -
         ],
     );
     target
+}
+
+fn assert_retained_generations_restore(workspace: &Path) {
+    let checkpoint = workspace.join(".beads/checkpoint");
+    for name in ["previous.json", "current.json"] {
+        let pointer: Value =
+            serde_json::from_slice(&fs::read(checkpoint.join(name)).unwrap()).unwrap();
+        let generation = pointer["generation_id"].as_str().unwrap();
+        let target = restore_generation_fresh(workspace, name, generation);
+        assert_eq!(
+            live_issue_ids(target.path()).len() as u64,
+            pointer["issue_count"].as_u64().unwrap(),
+            "restored issue count for {generation}"
+        );
+    }
+}
+
+#[test]
+fn legacy_previous_tail_recovers_from_a_verified_append_or_seal() {
+    let fixture = fixture_with_issues(1, "legacy tail");
+    let ws = fixture.path();
+    run_ok(ws, &["create", "--title", "later event"]);
+    flush_ok(ws);
+    let checkpoint = ws.join(".beads/checkpoint");
+    let fixed = "set/tail.jsonl";
+    let rewrite = |name: &str, transform: &dyn Fn(&mut Value)| {
+        let pointer_file = checkpoint.join(name);
+        let mut pointer: Value = serde_json::from_slice(&fs::read(&pointer_file).unwrap()).unwrap();
+        let root = checkpoint.join(pointer["active_root"]["path"].as_str().unwrap());
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&root).unwrap()).unwrap();
+        transform(&mut manifest);
+        let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        pointer["active_root"]["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+        fs::write(root, bytes).unwrap();
+        fs::write(pointer_file, serde_json::to_vec_pretty(&pointer).unwrap()).unwrap();
+    };
+
+    let newest = current_manifest(ws)["tail"].clone();
+    let sealed_path = checkpoint.join(newest["path"].as_str().unwrap());
+    fs::copy(&sealed_path, checkpoint.join(fixed)).unwrap();
+    for name in ["previous.json", "current.json"] {
+        rewrite(name, &|manifest| manifest["tail"]["path"] = json!(fixed));
+    }
+    assert_retained_generations_restore(ws);
+
+    // A legacy seal can remove the open file entirely. Only the segment
+    // whose bytes verify against both manifests can supply the earlier prefix.
+    rewrite("current.json", &|manifest| {
+        manifest["segments"]
+            .as_array_mut()
+            .unwrap()
+            .push(newest.clone());
+        manifest["tail"] = Value::Null;
+    });
+    fs::remove_file(checkpoint.join(fixed)).unwrap();
+    assert_retained_generations_restore(ws);
+
+    let mut damaged = fs::read(&sealed_path).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(sealed_path, damaged).unwrap();
+    let previous = checkpoint.join("previous.json");
+    let p: Value = serde_json::from_slice(&fs::read(&previous).unwrap()).unwrap();
+    assert!(bead_rs::service::checkpoint::verify_restore_source(
+        &previous,
+        p["generation_id"].as_str().unwrap()
+    )
+    .is_err());
+}
+
+#[test]
+fn set_v2_retains_then_reaps_legacy_and_addressed_tails() {
+    let fixture = fixture_with_issues(1, "tail migration");
+    let workspace = fixture.path();
+    let checkpoint = workspace.join(".beads/checkpoint");
+
+    // Synthesize the legacy layout with exactly the same verified event bytes.
+    let mut pointer = read_pointer(workspace);
+    let mut manifest = read_manifest(workspace, &pointer);
+    let legacy = "set/tail.jsonl";
+    fs::rename(
+        checkpoint.join(manifest["tail"]["path"].as_str().unwrap()),
+        checkpoint.join(legacy),
+    )
+    .unwrap();
+    manifest["tail"]["path"] = json!(legacy);
+    let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    pointer["active_root"]["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+    fs::write(
+        checkpoint.join(pointer["active_root"]["path"].as_str().unwrap()),
+        bytes,
+    )
+    .unwrap();
+    fs::write(
+        checkpoint.join("current.json"),
+        serde_json::to_vec_pretty(&pointer).unwrap(),
+    )
+    .unwrap();
+    let legacy_hash = sha256_file(&checkpoint.join(legacy));
+
+    run_ok(workspace, &["create", "--title", "first addressed tail"]);
+    flush_ok(workspace);
+    assert_eq!(sha256_file(&checkpoint.join(legacy)), legacy_hash);
+    assert_retained_generations_restore(workspace);
+    let manifest = current_manifest(workspace);
+    let addressed = manifest["tail"]["path"].as_str().unwrap();
+    assert_eq!(
+        addressed,
+        format!(
+            "set/seg/{}.jsonl",
+            manifest["tail"]["sha256"].as_str().unwrap()
+        )
+    );
+    let addressed_hash = sha256_file(&checkpoint.join(addressed));
+
+    run_ok(workspace, &["create", "--title", "second addressed tail"]);
+    flush_ok(workspace);
+    assert!(!checkpoint.join(legacy).exists());
+    assert_ne!(current_manifest(workspace)["tail"]["path"], addressed);
+    assert_eq!(sha256_file(&checkpoint.join(addressed)), addressed_hash);
+    assert_retained_generations_restore(workspace);
+
+    run_ok(
+        workspace,
+        &["create", "--title", "expire the first addressed tail"],
+    );
+    flush_ok(workspace);
+    assert!(!checkpoint.join(addressed).exists());
 }
 
 /// Replace `to`'s checkpoint set with the checkpoint set at `from_dir` --

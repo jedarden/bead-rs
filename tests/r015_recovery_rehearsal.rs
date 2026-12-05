@@ -48,8 +48,7 @@ fn snapshot_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 /// Every record line published under the checkpoint's `set/` tree -- the
-/// set-v2 default's record corpus (`set/shard/`, `set/seg/`, `set/rec/`,
-/// and the open `set/tail.jsonl`).
+/// set-v2 default's record corpus (`set/shard/`, `set/seg/`, and `set/rec/`).
 fn set_tree_lines(checkpoint: &Path) -> Vec<String> {
     fn walk(dir: &Path, out: &mut Vec<String>) {
         for entry in fs::read_dir(dir).unwrap() {

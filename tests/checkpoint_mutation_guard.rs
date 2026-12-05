@@ -44,33 +44,27 @@ fn sequence(path: &Path) -> i64 {
         .unwrap()
 }
 
-/// Every event record published under the checkpoint's `set/` tree. The
-/// default layout since 5d4c08a6 is set-v2: the event log lives in `set/seg/`
-/// segments and the open `set/tail.jsonl`, and no `forensic.jsonl` monolith
-/// is written.
+/// The current manifest selects the event prefix. Older tails can still be
+/// present on disk for recovery through the previous pointer.
 fn published_events(checkpoint: &Path) -> Vec<Value> {
-    fn walk(dir: &Path, out: &mut Vec<Value>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            if entry.file_type().unwrap().is_dir() {
-                walk(&path, out);
-            } else if path.extension().is_some_and(|ext| ext == "jsonl") {
-                for line in fs::read_to_string(&path).unwrap().lines() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let record: Value = serde_json::from_str(line).unwrap();
-                    if record.get("event").is_some() {
-                        out.push(record);
-                    }
-                }
-            }
-        }
+    let pointer: Value =
+        serde_json::from_slice(&fs::read(checkpoint.join("current.json")).unwrap()).unwrap();
+    let root = checkpoint.join(pointer["active_root"]["path"].as_str().unwrap());
+    let manifest: Value = serde_json::from_slice(&fs::read(root).unwrap()).unwrap();
+    let mut events = Vec::new();
+    for row in manifest["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(manifest.get("tail").filter(|row| !row.is_null()))
+    {
+        let body = fs::read_to_string(checkpoint.join(row["path"].as_str().unwrap())).unwrap();
+        events.extend(
+            body.lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap()),
+        );
     }
-    let mut out = Vec::new();
-    walk(&checkpoint.join("set"), &mut out);
-    out
+    events
 }
 
 /// A hermetic `git` invocation: no global or system config leaks in, and

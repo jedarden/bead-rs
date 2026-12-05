@@ -254,8 +254,8 @@ fn pack_event_segments(line_bytes: &[usize], events: &[EventRecord]) -> Vec<(Vec
 /// immutable for the life of the workspace (spec 6.2), so their rows carry
 /// forward verbatim; the open tail is the next seal unit, which makes every
 /// seal boundary a publication boundary and the sealed bytes exactly the
-/// outgoing tail's bytes — the rename of spec 6.2, whose old file step 4 of
-/// the 7.4 procedure removes.
+/// outgoing tail's bytes. Both generations can reference the same object
+/// when the tail becomes a sealed segment.
 ///
 /// `None` when there is no set-v2 pointer yet, or when the recorded
 /// boundaries no longer describe the live stream — a deletion inside the
@@ -367,8 +367,7 @@ fn write_set_object(
     Ok((rel, hash))
 }
 
-/// Write a `set/` artifact at a fixed path (the tail), or a content-addressed
-/// one, with the publication temp/rename/fsync discipline.
+/// Write a `set/` artifact with the publication temp/rename/fsync discipline.
 fn write_set_file(
     checkpoint_dir: &Path,
     rel: &str,
@@ -520,6 +519,7 @@ pub(super) fn publish_set_v2_checkpoint(
                     scratch_dir,
                 )?;
             }
+            let has_oversize_records = !oversize.is_empty();
             for row in oversize {
                 // Reference rows live in the shard; their payloads were
                 // already written to set/rec/ by push_record_line.
@@ -546,6 +546,7 @@ pub(super) fn publish_set_v2_checkpoint(
                 "sha256": hash,
                 "byte_length": body.len(),
                 "record_count": partition.members.len(),
+                "has_oversize_records": has_oversize_records,
             }));
         }
         Ok(())
@@ -598,8 +599,8 @@ pub(super) fn publish_set_v2_checkpoint(
             // Sealed segments carry forward immutably (spec 6.2); the open
             // tail is the next seal unit. It seals whole when this
             // publication's appends would push it past SEG_SEAL — so the
-            // sealed bytes are exactly the outgoing tail's bytes, the
-            // rename of spec 6.2 — or when it already exceeded SEG_SEAL by
+            // sealed bytes are exactly the outgoing tail's bytes — or
+            // when it already exceeded SEG_SEAL by
             // itself, so a repeated publication finishes the seal.
             let new_bytes: usize = (prev.covered_end..event_line_bytes.len())
                 .map(|i| event_line_bytes[i] + 1)
@@ -632,6 +633,10 @@ pub(super) fn publish_set_v2_checkpoint(
             if let Some(rel) = row.get("path").and_then(|v| v.as_str()) {
                 referenced_paths.push(rel.to_string());
             }
+            if needs_reference_scan(checkpoint_dir, row) {
+                let bytes = read_manifest_object(checkpoint_dir, row)?;
+                collect_oversize_paths(&bytes, &mut referenced_paths)?;
+            }
         }
     }
     let mut tail_row: Option<serde_json::Value> = None;
@@ -648,6 +653,7 @@ pub(super) fn publish_set_v2_checkpoint(
                 scratch_dir,
             )?;
         }
+        let has_oversize_records = !oversize.is_empty();
         for row in oversize {
             referenced_paths.push(
                 row.get("path")
@@ -672,49 +678,34 @@ pub(super) fn publish_set_v2_checkpoint(
             }),
             _ => serde_json::json!(null),
         };
+        // The manifest distinguishes the open tail from sealed segments.
+        // Appending writes fresh bytes without disturbing a retained tail,
+        // and sealing can reuse the exact same object.
+        let (rel, hash) = write_set_object(
+            checkpoint_dir,
+            "seg",
+            &format!("seg-{}", group_index),
+            &body,
+            changed_paths,
+            scratch_dir,
+        )?;
+        referenced_paths.push(rel.clone());
+        let row = serde_json::json!({
+            "path": rel,
+            "sha256": hash,
+            "byte_length": body.len(),
+            "event_count": members.len(),
+            "sequence_range": sequence_range,
+            "origin_range": origin_range,
+            "has_oversize_records": has_oversize_records,
+        });
         if *sealed {
-            let (rel, hash) = write_set_object(
-                checkpoint_dir,
-                "seg",
-                &format!("seg-{}", group_index),
-                &body,
-                changed_paths,
-                scratch_dir,
-            )?;
-            referenced_paths.push(rel.clone());
-            if segment_digests.contains(&hash) {
-                continue;
+            if !segment_digests.contains(&hash) {
+                segment_digests.push(hash);
+                segment_rows.push(row);
             }
-            segment_digests.push(hash.clone());
-            segment_rows.push(serde_json::json!({
-                "path": rel,
-                "sha256": hash,
-                "byte_length": body.len(),
-                "event_count": members.len(),
-                "sequence_range": sequence_range,
-                "origin_range": origin_range,
-            }));
         } else {
-            // The one open tail; rewritten by every publication that has
-            // events at all, so its fixed path never content-addresses.
-            write_set_file(
-                checkpoint_dir,
-                "set/tail.jsonl",
-                "tail",
-                &body,
-                changed_paths,
-                scratch_dir,
-            )?;
-            let hash = format!("{:x}", Sha256::digest(&body));
-            referenced_paths.push("set/tail.jsonl".to_string());
-            tail_row = Some(serde_json::json!({
-                "path": "set/tail.jsonl",
-                "sha256": hash,
-                "byte_length": body.len(),
-                "event_count": members.len(),
-                "sequence_range": sequence_range,
-                "origin_range": origin_range,
-            }));
+            tail_row = Some(row);
         }
     }
 
@@ -764,45 +755,82 @@ pub(super) fn publish_set_v2_checkpoint(
     })
 }
 
-/// Every checkpoint-relative file a set-v2 pointer's generation selects:
-/// the manifest itself plus every artifact row it tabulates (spec 7.3).
-/// Best effort, matching the pointer readers' degrade-safely rule.
+/// Earlier manifests have no inline/oversize hint. Their selected artifacts
+/// can contain references whenever the workspace has an oversize object pool.
+fn needs_reference_scan(checkpoint_dir: &Path, row: &serde_json::Value) -> bool {
+    row["has_oversize_records"]
+        .as_bool()
+        .unwrap_or_else(|| checkpoint_dir.join("set/rec").is_dir())
+}
+
+fn read_manifest_object(checkpoint_dir: &Path, row: &serde_json::Value) -> Result<Vec<u8>> {
+    let path = row["path"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Set artifact missing path"))?;
+    let sha = row["sha256"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Set artifact missing sha256"))?;
+    read_verified_set_artifact(checkpoint_dir, path, sha, row["byte_length"].as_u64())
+}
+
+fn collect_oversize_paths(bytes: &[u8], files: &mut Vec<String>) -> Result<()> {
+    for line in bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let record: serde_json::Value = serde_json::from_slice(line)?;
+        if record["ref"].as_bool() == Some(true) {
+            let hash = record["sha256"]
+                .as_str()
+                .ok_or_else(|| anyhow!("Oversize reference missing sha256"))?;
+            let path = format!("set/rec/{hash}.jsonl");
+            if !super::is_sha256_digest(hash) || record["path"].as_str() != Some(&path) {
+                bail!("Invalid content address in oversize reference");
+            }
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Every file selected by the pointer, including the oversize records inside
+/// its shards, sealed segments, and tail.
 pub(super) fn set_v2_structural_referenced_files(
-    checkpoint_dir: &Path,
+    pointer_path: &Path,
     manifest_rel: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
+    let checkpoint_dir = pointer_path
+        .parent()
+        .ok_or_else(|| anyhow!("Pointer has no parent directory"))?;
     let mut files = vec![manifest_rel.to_string()];
     let Ok(data) = std::fs::read_to_string(checkpoint_dir.join(manifest_rel)) else {
-        return files;
+        return Ok(files);
     };
     let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&data) else {
-        return files;
+        return Ok(files);
     };
-    if let Some(shards) = manifest.get("shards").and_then(|v| v.as_array()) {
-        files.extend(
-            shards
-                .iter()
-                .filter_map(|row| row.get("path").and_then(|v| v.as_str()))
-                .map(str::to_string),
-        );
+    for key in ["shards", "segments", "tail"] {
+        let rows = &manifest[key];
+        let rows = if key == "tail" && !rows.is_null() {
+            std::slice::from_ref(rows)
+        } else {
+            rows.as_array().map(Vec::as_slice).unwrap_or_default()
+        };
+        for row in rows {
+            if let Some(path) = row["path"].as_str() {
+                files.push(path.to_string());
+            }
+            if needs_reference_scan(checkpoint_dir, row) {
+                let bytes = if key == "tail" {
+                    read_verified_tail(pointer_path, &manifest, row)?
+                } else {
+                    read_manifest_object(checkpoint_dir, row)?
+                };
+                collect_oversize_paths(&bytes, &mut files)?;
+            }
+        }
     }
-    if let Some(segments) = manifest.get("segments").and_then(|v| v.as_array()) {
-        files.extend(
-            segments
-                .iter()
-                .filter_map(|row| row.get("path").and_then(|v| v.as_str()))
-                .map(str::to_string),
-        );
-    }
-    if let Some(path) = manifest
-        .get("tail")
-        .filter(|v| !v.is_null())
-        .and_then(|t| t.get("path"))
-        .and_then(|v| v.as_str())
-    {
-        files.push(path.to_string());
-    }
-    files
+    Ok(files)
 }
 
 /// Whether a checkpoint-relative path may be reaped by structural retention
@@ -883,14 +911,97 @@ pub(super) fn read_verified_set_artifact(
     Ok(data)
 }
 
+/// Older manifests shared one mutable tail path. If a later append or seal
+/// displaced the previous tail, recover only its exact authenticated prefix
+/// from the successor's verified event artifact. Current and immutable
+/// artifacts still require an exact length and digest.
+fn read_verified_tail(
+    pointer_path: &Path,
+    manifest: &serde_json::Value,
+    tail: &serde_json::Value,
+) -> Result<Vec<u8>> {
+    let base = pointer_path
+        .parent()
+        .ok_or_else(|| anyhow!("Pointer has no parent directory"))?;
+    let rel = tail["path"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Tail row missing path"))?;
+    let sha = tail["sha256"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Tail row missing sha256"))?;
+    let len = tail["byte_length"].as_u64();
+    let original = match read_verified_set_artifact(base, rel, sha, len) {
+        Ok(bytes) => return Ok(bytes),
+        Err(error) if rel == "set/tail.jsonl" && pointer_path.ends_with("previous.json") => error,
+        Err(error) => return Err(error),
+    };
+
+    let size = len
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| anyhow!("Invalid legacy tail length"))?;
+    if size == 0 {
+        if tail["event_count"].as_u64() == Some(0) && format!("{:x}", Sha256::digest([])) == sha {
+            return Ok(Vec::new());
+        }
+        return Err(original);
+    }
+    let first = tail["origin_range"]
+        .get("first")
+        .ok_or_else(|| anyhow!("Legacy tail has no first event"))?;
+    let next = super::read_restore_pointer(&base.join("current.json"))?;
+    if next.mode != "set-v2"
+        || Some(next.store_uuid.as_str()) != manifest["store_uuid"].as_str()
+        || !manifest["snapshot_sequence"]
+            .as_i64()
+            .is_some_and(|seq| next.snapshot_sequence >= seq)
+    {
+        return Err(original);
+    }
+    super::verified_checkpoint_path(base, &next.active_root.path, "set", "json")?;
+    let root =
+        read_verified_set_artifact(base, &next.active_root.path, &next.active_root.sha256, None)?;
+    let successor: serde_json::Value = serde_json::from_slice(&root)?;
+    let candidate = successor["segments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(successor.get("tail"))
+        .find(|row| row["origin_range"].get("first") == Some(first));
+    let Some(row) = candidate else {
+        return Err(original);
+    };
+    let (Some(path), Some(hash), Some(length)) = (
+        row["path"].as_str(),
+        row["sha256"].as_str(),
+        row["byte_length"].as_u64(),
+    ) else {
+        return Err(original);
+    };
+    if path != "set/tail.jsonl" && path != format!("set/seg/{hash}.jsonl") {
+        return Err(original);
+    }
+    let mut bytes = read_verified_set_artifact(base, path, hash, Some(length))?;
+    if bytes.len() < size {
+        return Err(original);
+    }
+    bytes.truncate(size);
+    if format!("{:x}", Sha256::digest(&bytes)) == sha {
+        return Ok(bytes);
+    }
+    Err(original)
+}
+
 /// Verify the complete set-v2 closure a restore pointer selects (spec 13):
 /// the manifest's identity and counts against the pointer, then every
 /// tabulated artifact's existence, digest, and byte length.
 pub(super) fn verify_set_v2_restore_closure(
-    base: &Path,
+    pointer_path: &Path,
     manifest_path: &Path,
     pointer: &super::RestorePointer,
 ) -> Result<()> {
+    let base = pointer_path
+        .parent()
+        .ok_or_else(|| anyhow!("Pointer has no parent directory"))?;
     let bytes = std::fs::read(manifest_path)?;
     let manifest: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|error| anyhow!("Unverified restore source: invalid set-v2 manifest: {error}"))?;
@@ -1011,17 +1122,7 @@ pub(super) fn verify_set_v2_restore_closure(
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("Unverified restore source: tail row missing path"))?;
-        let sha = tail
-            .get("sha256")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("Unverified restore source: tail row missing sha256"))?;
-        read_verified_set_artifact(
-            base,
-            rel,
-            sha,
-            tail.get("byte_length").and_then(|v| v.as_u64()),
-        )
-        .map_err(|error| {
+        read_verified_tail(pointer_path, &manifest, tail).map_err(|error| {
             anyhow!(
                 "Unverified restore source: tail {} unusable: {}",
                 rel,
@@ -1041,32 +1142,22 @@ pub(super) fn verify_set_v2_restore_closure(
 
 /// Stage a set-v2 checkpoint into the shared forensic staging shape: shard
 /// rows first, then sealed segments in manifest order, then the tail.
-pub(super) fn stage_set_v2_checkpoint(pointer_path: &Path) -> Result<super::ForensicStaging> {
-    use super::{process_checkpoint_file, AttemptOutcomeRecord, CheckpointMode, RedactionRecords};
+pub(super) fn stage_set_v2_checkpoint(
+    pointer_path: &Path,
+    root: &super::RestorePointerRoot,
+) -> Result<super::ForensicStaging> {
+    use super::{
+        process_checkpoint_records, AttemptOutcomeRecord, CheckpointMode, RedactionRecords,
+    };
 
     let base = pointer_path
         .parent()
         .ok_or_else(|| anyhow!("Pointer has no parent directory"))?;
 
-    let pointer_data = std::fs::read_to_string(pointer_path)?;
-    let pointer: serde_json::Value =
-        serde_json::from_str(&pointer_data).map_err(|e| anyhow!("Invalid pointer JSON: {}", e))?;
-    super::reject_archaeology_view(&pointer, pointer_path)?;
-
-    let manifest_rel = pointer
-        .get("active_root")
-        .and_then(|r| r.get("path"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("Pointer missing active_root path"))?;
-    let manifest_sha = pointer
-        .get("active_root")
-        .and_then(|r| r.get("sha256"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("Pointer missing active_root sha256"))?;
-    let manifest_bytes = read_verified_set_artifact(base, manifest_rel, manifest_sha, None)?;
+    let manifest_bytes = read_verified_set_artifact(base, &root.path, &root.sha256, None)?;
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| anyhow!("Invalid set-v2 manifest JSON: {}", e))?;
-    super::reject_archaeology_view(&manifest, &base.join(manifest_rel))?;
+    super::reject_archaeology_view(&manifest, &base.join(&root.path))?;
 
     let store_uuid = manifest
         .get("store_uuid")
@@ -1093,8 +1184,7 @@ pub(super) fn stage_set_v2_checkpoint(pointer_path: &Path) -> Result<super::Fore
     let mut seen_attempt_ids = std::collections::HashSet::new();
 
     let process_artifact = |rel: &str,
-                            sha: &str,
-                            len: Option<u64>,
+                            bytes: Vec<u8>,
                             hasher: &mut Sha256,
                             issues: &mut Vec<_>,
                             dependencies: &mut Vec<_>,
@@ -1106,13 +1196,11 @@ pub(super) fn stage_set_v2_checkpoint(pointer_path: &Path) -> Result<super::Fore
                             seen_issue_ids: &mut std::collections::HashSet<String>,
                             seen_event_identities: &mut std::collections::HashSet<String>,
                             seen_receipt_ids: &mut std::collections::HashSet<String>,
-                            _seen_attempt_ids: &mut std::collections::HashSet<String>|
+                            seen_attempt_ids: &mut std::collections::HashSet<String>|
      -> Result<()> {
-        // Digest before use (spec 13); the parse then reads the same bytes.
-        read_verified_set_artifact(base, rel, sha, len)?;
-        let path = base.join(rel);
-        let data = process_checkpoint_file(
-            &path,
+        let data = process_checkpoint_records(
+            bytes.as_slice(),
+            &base.join(rel),
             Some(base),
             hasher,
             seen_issue_ids,
@@ -1124,7 +1212,12 @@ pub(super) fn stage_set_v2_checkpoint(pointer_path: &Path) -> Result<super::Fore
         labels.extend(data.labels);
         events.extend(data.events);
         receipts.extend(data.receipts);
-        attempt_outcomes.extend(data.attempt_outcomes);
+        for outcome in data.attempt_outcomes {
+            if !seen_attempt_ids.insert(outcome.attempt_id.clone()) {
+                bail!("{}: duplicate attempt ID: {}", rel, outcome.attempt_id);
+            }
+            attempt_outcomes.push(outcome);
+        }
         redaction.findings.extend(data.redaction.findings);
         redaction
             .acknowledgments
@@ -1147,8 +1240,12 @@ pub(super) fn stage_set_v2_checkpoint(pointer_path: &Path) -> Result<super::Fore
                 .ok_or_else(|| anyhow!("Shard row missing sha256"))?;
             process_artifact(
                 rel,
-                sha,
-                row.get("byte_length").and_then(|v| v.as_u64()),
+                read_verified_set_artifact(
+                    base,
+                    rel,
+                    sha,
+                    row.get("byte_length").and_then(|v| v.as_u64()),
+                )?,
                 &mut hasher,
                 &mut issues,
                 &mut dependencies,
@@ -1176,8 +1273,12 @@ pub(super) fn stage_set_v2_checkpoint(pointer_path: &Path) -> Result<super::Fore
                 .ok_or_else(|| anyhow!("Segment row missing sha256"))?;
             process_artifact(
                 rel,
-                sha,
-                row.get("byte_length").and_then(|v| v.as_u64()),
+                read_verified_set_artifact(
+                    base,
+                    rel,
+                    sha,
+                    row.get("byte_length").and_then(|v| v.as_u64()),
+                )?,
                 &mut hasher,
                 &mut issues,
                 &mut dependencies,
@@ -1198,14 +1299,9 @@ pub(super) fn stage_set_v2_checkpoint(pointer_path: &Path) -> Result<super::Fore
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("Tail row missing path"))?;
-        let sha = tail
-            .get("sha256")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("Tail row missing sha256"))?;
         process_artifact(
             rel,
-            sha,
-            tail.get("byte_length").and_then(|v| v.as_u64()),
+            read_verified_tail(pointer_path, &manifest, tail)?,
             &mut hasher,
             &mut issues,
             &mut dependencies,
@@ -1260,6 +1356,23 @@ pub(super) fn stage_set_v2_checkpoint(pointer_path: &Path) -> Result<super::Fore
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displaced_empty_legacy_tail_must_match_the_empty_digest() {
+        let workspace = tempfile::tempdir().unwrap();
+        let previous = workspace.path().join("previous.json");
+        let mut tail = serde_json::json!({
+            "path": "set/tail.jsonl", "sha256": format!("{:x}", Sha256::digest([])),
+            "byte_length": 0, "event_count": 0, "origin_range": null
+        });
+        assert!(
+            read_verified_tail(&previous, &serde_json::Value::Null, &tail)
+                .unwrap()
+                .is_empty()
+        );
+        tail["sha256"] = format!("{:x}", Sha256::digest(b"later")).into();
+        assert!(read_verified_tail(&previous, &serde_json::Value::Null, &tail).is_err());
+    }
 
     fn line(record_type: &str, payload: serde_json::Value) -> Vec<u8> {
         let mut record = serde_json::Map::new();

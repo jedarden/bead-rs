@@ -2164,6 +2164,8 @@ struct RestorePointer {
     #[serde(default)]
     redaction_record_count: usize,
     total_record_count: usize,
+    #[serde(skip)]
+    extensions: RecordExtensions,
 }
 
 /// Select and completely verify the immutable checkpoint generation named by
@@ -2172,17 +2174,14 @@ struct RestorePointer {
 /// pointer whose root and complete object closure verify.
 pub fn verify_restore_source(source: &Path, generation_id: &str) -> Result<VerifiedRestoreSource> {
     validate_generation_name(generation_id)?;
-    let pointer_path = select_restore_pointer(source, generation_id)?;
-    let pointer = read_restore_pointer(&pointer_path)?;
+    let (pointer_path, pointer) = select_restore_pointer(source, generation_id)?;
+    verify_selected_restore_source(pointer_path, pointer)
+}
 
-    if pointer.generation_id != generation_id {
-        bail!(
-            "Restore generation mismatch: requested '{}', but {} selects '{}'. Name the exact immutable generation to restore.",
-            generation_id,
-            pointer_path.display(),
-            pointer.generation_id
-        );
-    }
+fn verify_selected_restore_source(
+    pointer_path: PathBuf,
+    pointer: RestorePointer,
+) -> Result<VerifiedRestoreSource> {
     if pointer.schema_version != 1 {
         bail!(
             "Unverified restore source: pointer schema_version {} is not supported",
@@ -2245,10 +2244,20 @@ pub fn verify_restore_source(source: &Path, generation_id: &str) -> Result<Verif
     match mode {
         CheckpointMode::Monolithic => verify_monolithic_restore_records(&root)?,
         CheckpointMode::Sharded => verify_sharded_restore_closure(base, &root, &pointer)?,
-        CheckpointMode::SetV2 => set_v2::verify_set_v2_restore_closure(base, &root, &pointer)?,
+        CheckpointMode::SetV2 => {
+            set_v2::verify_set_v2_restore_closure(&pointer_path, &root, &pointer)?
+        }
     }
 
-    let mut staging = stage_pointer_checkpoint(&pointer_path)?;
+    let mut staging = if mode == CheckpointMode::SetV2 {
+        // Publication can rotate this pointer while verification is in progress.
+        // Use the root and extensions captured when selecting the generation.
+        let mut staging = set_v2::stage_set_v2_checkpoint(&pointer_path, &pointer.active_root)?;
+        staging.pointer_extensions = pointer.extensions.clone();
+        staging
+    } else {
+        stage_pointer_checkpoint(&pointer_path)?
+    };
     staging.input_hash = pointer.active_root.sha256.clone();
     staging.store_uuid = pointer.store_uuid.clone();
     staging.snapshot_sequence = pointer.snapshot_sequence;
@@ -2287,7 +2296,9 @@ pub fn verify_restore_source(source: &Path, generation_id: &str) -> Result<Verif
     )?;
     match mode {
         CheckpointMode::Sharded => verify_sharded_restore_closure(base, &root, &pointer)?,
-        CheckpointMode::SetV2 => set_v2::verify_set_v2_restore_closure(base, &root, &pointer)?,
+        CheckpointMode::SetV2 => {
+            set_v2::verify_set_v2_restore_closure(&pointer_path, &root, &pointer)?
+        }
         CheckpointMode::Monolithic => {}
     }
 
@@ -2324,7 +2335,7 @@ fn validate_generation_name(generation_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn select_restore_pointer(source: &Path, generation_id: &str) -> Result<PathBuf> {
+fn select_restore_pointer(source: &Path, generation_id: &str) -> Result<(PathBuf, RestorePointer)> {
     let metadata = std::fs::symlink_metadata(source).map_err(|error| {
         anyhow!(
             "Restore source not found or unreadable at {}: {}",
@@ -2349,7 +2360,7 @@ fn select_restore_pointer(source: &Path, generation_id: &str) -> Result<PathBuf>
                 pointer.generation_id
             );
         }
-        return Ok(source.to_path_buf());
+        return Ok((source.to_path_buf(), pointer));
     }
     if !metadata.is_dir() {
         bail!(
@@ -2365,7 +2376,9 @@ fn select_restore_pointer(source: &Path, generation_id: &str) -> Result<PathBuf>
             continue;
         }
         match read_restore_pointer(&candidate) {
-            Ok(pointer) if pointer.generation_id == generation_id => return Ok(candidate),
+            Ok(pointer) if pointer.generation_id == generation_id => {
+                return Ok((candidate, pointer))
+            }
             Ok(pointer) => available.push(pointer.generation_id),
             Err(error) => available.push(format!("{name}: invalid ({error})")),
         }
@@ -2402,13 +2415,15 @@ fn read_restore_pointer(path: &Path) -> Result<RestorePointer> {
         )
     })?;
     reject_archaeology_view(&value, path)?;
-    serde_json::from_value(value).map_err(|error| {
+    let mut pointer = RestorePointer::deserialize(&value).map_err(|error| {
         anyhow!(
             "Unverified restore source: {} is missing required generation pointer fields: {}",
             path.display(),
             error
         )
-    })
+    })?;
+    pointer.extensions = pointer_extensions_of(&value);
+    Ok(pointer)
 }
 
 fn reject_archaeology_view(value: &serde_json::Value, path: &Path) -> Result<()> {
@@ -3016,7 +3031,9 @@ fn stage_pointer_checkpoint(pointer_path: &Path) -> Result<ForensicStaging> {
             Ok(staging)
         }
         "set-v2" => {
-            let mut staging = set_v2::stage_set_v2_checkpoint(pointer_path)?;
+            let root = RestorePointerRoot::deserialize(&pointer["active_root"])
+                .map_err(|error| anyhow!("Invalid set-v2 pointer active_root: {error}"))?;
+            let mut staging = set_v2::stage_set_v2_checkpoint(pointer_path, &root)?;
             staging.pointer_extensions = pointer_extensions_of(&pointer);
             Ok(staging)
         }
@@ -3716,7 +3733,10 @@ fn process_shard_file(
     seen_event_identities: &mut HashSet<String>,
     seen_receipt_ids: &mut HashSet<String>,
 ) -> Result<ShardData> {
-    process_checkpoint_file(
+    let file = File::open(shard_path)
+        .map_err(|e| anyhow!("Failed to open shard {}: {}", shard_path.display(), e))?;
+    process_checkpoint_records(
+        BufReader::new(file),
         shard_path,
         None,
         hasher,
@@ -3730,7 +3750,8 @@ fn process_shard_file(
 /// references (spec 6.3) when `oversize_base` names the checkpoint set.
 /// Hashes cover the resolved record bytes, so the staging input hash stays
 /// a function of record content, not of where a large record was stored.
-fn process_checkpoint_file(
+fn process_checkpoint_records(
+    reader: impl BufRead,
     artifact_path: &Path,
     oversize_base: Option<&Path>,
     hasher: &mut Sha256,
@@ -3738,11 +3759,6 @@ fn process_checkpoint_file(
     seen_event_identities: &mut HashSet<String>,
     seen_receipt_ids: &mut HashSet<String>,
 ) -> Result<ShardData> {
-    let file = File::open(artifact_path)
-        .map_err(|e| anyhow!("Failed to open shard {}: {}", artifact_path.display(), e))?;
-
-    let reader = BufReader::new(file);
-
     let mut shard_data = ShardData {
         issues: Vec::new(),
         dependencies: Vec::new(),
@@ -9894,14 +9910,10 @@ pub(crate) fn read_pointer_referenced_files(pointer_path: &Path) -> Result<HashS
         if pointer.get("mode").and_then(|v| v.as_str()) == Some("set-v2") {
             if let Some(root) = pointer.get("active_root").and_then(|r| r.get("path")) {
                 if let Some(path_str) = root.as_str() {
-                    for file in set_v2::set_v2_structural_referenced_files(
-                        pointer_path
-                            .parent()
-                            .unwrap_or_else(|| std::path::Path::new(".")),
+                    files.extend(set_v2::set_v2_structural_referenced_files(
+                        pointer_path,
                         path_str,
-                    ) {
-                        files.insert(file);
-                    }
+                    )?);
                 }
             }
         }
@@ -11233,6 +11245,62 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn set_v2_restore_stages_selected_generation_after_pointer_rotation() -> Result<()> {
+        let directory = TempDir::new()?;
+        let base = directory.path();
+        fs::create_dir_all(base.join("set/seg"))?;
+        let publish = |generation: &str, actor: &str| -> Result<()> {
+            let event = serde_json::json!({
+                "record_type": "event", "event": {
+                    "$schema": "urn:bead-rs:schema:event:native-v1",
+                    "origin_store_uuid": "test-store", "origin_event_sequence": 1,
+                    "kind": "created", "actor": actor, "time": "2026-10-25T00:00:00Z",
+                    "detail": {}
+                }
+            });
+            let event = format!("{event}\n");
+            let digest = format!("{:x}", Sha256::digest(event.as_bytes()));
+            let tail = format!("set/seg/{digest}.jsonl");
+            fs::write(base.join(&tail), &event)?;
+            let manifest = serde_json::json!({
+                "format": "checkpoint-set-v2", "schema_version": 1,
+                "store_uuid": "test-store", "snapshot_sequence": 1, "event_count": 1,
+                "shards": [], "segments": [], "tail": {
+                    "path": tail, "sha256": digest, "byte_length": event.len(), "event_count": 1
+                }
+            });
+            let manifest = serde_json::to_vec(&manifest)?;
+            let root = format!("set/manifest-{generation}.json");
+            fs::write(base.join(&root), &manifest)?;
+            let pointer = serde_json::json!({
+                "schema_version": 1, "mode": "set-v2", "generation_id": generation,
+                "store_uuid": "test-store", "snapshot_sequence": 1, "issue_count": 0,
+                "event_count": 1, "receipt_count": 0, "total_record_count": 1,
+                "active_root": {"path": root, "sha256": format!("{:x}", Sha256::digest(&manifest))},
+                "extension_marker": actor
+            });
+            fs::write(base.join("current.json"), serde_json::to_vec(&pointer)?)?;
+            Ok(())
+        };
+        let requested = "gen-11111111111111111111111111111111";
+        publish(requested, "original")?;
+        let (path, selected) = select_restore_pointer(base, requested)?;
+        publish("gen-22222222222222222222222222222222", "replacement")?;
+
+        let verified = verify_selected_restore_source(path, selected)?;
+        assert_eq!(verified.generation_id, requested);
+        assert_eq!(
+            verified.staging.events[0].actor.as_deref(),
+            Some("original")
+        );
+        assert_eq!(
+            verified.staging.pointer_extensions["extension_marker"],
+            "original"
+        );
+        Ok(())
+    }
 
     /// `doctor` calls a store with no attempt_outcomes table a healthy legacy
     /// workspace. The publisher must agree, or such a store passes every

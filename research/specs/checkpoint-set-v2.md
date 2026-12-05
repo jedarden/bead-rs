@@ -92,9 +92,9 @@ current.json                  pointer (mode set-v2)
 previous.json                 retained prior pointer
 set/manifest-<gen>.json       generation manifest
 set/shard/<sha256>.jsonl      keyed-record shards (issues, receipts, outcomes, redactions)
-set/seg/<sha256>.jsonl        sealed event segments
+set/seg/<sha256>.jsonl        event segments, including each generation's open tail
 set/rec/<sha256>.jsonl        oversize records, referenced by shards and segments
-set/tail.jsonl                the one open event segment
+set/tail.jsonl                legacy open tail selected by an older manifest
 ```
 
 The `set/` tree is physically disjoint from the `objects/` and `manifests/`
@@ -183,11 +183,19 @@ sequences are contiguous across the whole concatenation.
 
 ### 6.2 Seal rule
 
-A publication appends its new events to the tail. If the tail's post-append
-byte length exceeds `SEG_SEAL`, the tail **seals**: it is renamed to its
-content-addressed name `set/seg/<sha256>.jsonl`, recorded in the manifest as
-a sealed segment with its sequence ranges, and a new empty tail opens in the
-same publication. A sealed segment is immutable for the life of the
+A publication appends new events to the logical tail. The manifest's `tail`
+row names the immutable `set/seg/<sha256>.jsonl` object containing that
+generation's open tail. Earlier manifests can still name `set/tail.jsonl`.
+A writer must preserve this legacy file while a retained pointer references it.
+If an older writer already replaced the file, the reader may recover the
+previous generation's tail from the successor's verified event segment or
+tail that starts at the same origin event. The recovered prefix must match
+both the byte length and SHA-256 recorded by the previous manifest. A
+missing or mismatched prefix fails verification before activation.
+If the tail's byte length with the appended events exceeds `SEG_SEAL`, the
+outgoing tail **seals**. Its bytes become a sealed segment with the recorded
+sequence ranges, and newly appended events start a fresh tail in the same
+publication. A sealed segment is immutable for the life of the
 workspace: it is never appended to, rewritten, repacked, or re-split. The
 manifest never records two sealed segments with the same digest. A sealed
 segment is therefore at most `SEG_SEAL` plus one publication's appended
@@ -238,6 +246,11 @@ time, profile, the complete record counts, the partition bounds of sections
 - oversize-record rows are not tabulated; shards and segments reference
   `set/rec/` paths directly and readers verify them.
 
+Each artifact row may carry a boolean `has_oversize_records`. A false value
+marks a fully inline artifact. Retention follows the reference records inside
+other artifacts, including those from older manifests without this field, to
+keep every oversize object selected by either generation.
+
 The manifest's size grows with the number of shards and segments only — at
 roughly 128 bytes per row — never with issue or event content. It contains
 no record payloads. No authoritative manifest is ever overwritten or reused
@@ -264,8 +277,8 @@ orphan files that the next publication reaps.
 3. Write the new `current.json` to a `.tmp` sibling with the old pointer
    promoted to `previous.json`, fsync, then atomically rename it over
    `current.json`.
-4. Apply the structural deletions of section 7.3; remove the sealed tail's
-   old file.
+4. Apply the structural deletions of section 7.3. Reap an old tail only after
+   both retained manifests have stopped referencing its path.
 
 A crash before step 3 leaves the old generation authoritative; a crash after
 step 3 leaves the new one authoritative. Publication state is derived from
@@ -349,8 +362,8 @@ git cat-file --batch-check='%(objectname) %(objecttype) %(objectsize)' \
 bounded event append) in a 3,000-issue workspace adds **at most 256 KiB** of
 new blob bytes per publication, pointer files included. The structural
 bounds deliver this: one rewritten shard at or under `SHARD_SPLIT` (96 KiB;
-a tail-sealing publication adds a sealed segment at or under
-`SEG_SEAL` + append and opens an empty tail, together under 80 KiB), a
+a tail-sealing publication reuses the outgoing segment and writes the new
+tail containing the append, together under 80 KiB), a
 manifest of roughly 128 bytes per row for a few hundred entries (tens of
 KiB), and a fixed-shape pointer under 4 KiB. One exception is disclosed
 rather than hidden: a changed record larger than `RECORD_INLINE` (64 KiB)
@@ -406,7 +419,7 @@ clean-room protocol.
 10. **`set-v2-crash-ordering`** — with publication interrupted before the
     pointer swap the old generation stays authoritative and the next
     publication reaps the orphans; interrupted after the swap, the new
-    generation is authoritative and the sealed tail's removal is idempotent.
+    generation is authoritative and cleanup of unreferenced tails is idempotent.
 11. **`set-v2-concurrent-publication`** — two publishers race on one
     workspace; the loser exits 0 after re-deriving, and at quiesce the
     pointer names one complete generation covering every committed mutation.

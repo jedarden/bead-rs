@@ -51,13 +51,8 @@ fn copy_checkpoint_tree(from: &Path, to: &Path) {
 
 struct Source {
     _dir: TempDir,
-    _frozen_dir: TempDir,
     workspace: PathBuf,
     checkpoint: PathBuf,
-    /// Immutable copy of the checkpoint set as of the first generation —
-    /// the shape a git commit retains under R026, and the same generation
-    /// the live workspace's `previous.json` selects.
-    frozen_first: PathBuf,
     previous: Value,
     current: Value,
     first_id: String,
@@ -86,15 +81,6 @@ fn historical_source_in_mode(mode: Option<&str>) -> Source {
     let first_id = create_issue(&workspace, "first historical title");
     run(&workspace, &["sync", "flush-only"]);
 
-    // Freeze the first generation as an immutable snapshot. Under set-v2 a
-    // later publication appends to the same open tail, so the live
-    // checkpoint directory stops verifying the retained generation (a
-    // verifier defect tracked separately); the frozen copy is the shape
-    // archaeology actually consumes — a committed generation.
-    let frozen_dir = tempfile::tempdir().unwrap();
-    let frozen_first = frozen_dir.path().join("checkpoint");
-    copy_checkpoint_tree(&workspace.join(".beads/checkpoint"), &frozen_first);
-
     run(
         &workspace,
         &["update", &first_id, "--notes", "revised for archaeology"],
@@ -121,10 +107,8 @@ fn historical_source_in_mode(mode: Option<&str>) -> Source {
 
     Source {
         _dir: dir,
-        _frozen_dir: frozen_dir,
         workspace,
         checkpoint,
-        frozen_first,
         previous,
         current,
         first_id,
@@ -163,7 +147,7 @@ fn query_uses_retained_pointer_read_only_without_a_workspace() {
     let source = historical_source();
     let outside = tempfile::tempdir().unwrap();
     let database_before = fs::read(source.workspace.join(".beads/beads.db")).unwrap();
-    let first_generation = source.frozen_first.join("current.json");
+    let first_generation = source.checkpoint.join("previous.json");
     let query = title_query("first");
 
     let output = run(
@@ -185,8 +169,8 @@ fn query_uses_retained_pointer_read_only_without_a_workspace() {
     assert_eq!(report["importable"], false);
     assert_eq!(report["generation"]["mode"], "set-v2");
     assert_eq!(
-        report["generation"]["generation_id"], source.previous["generation_id"],
-        "the frozen snapshot must be the generation previous.json retains"
+        report["generation"]["generation_id"],
+        source.previous["generation_id"]
     );
     assert_eq!(report["results"].as_array().unwrap().len(), 1);
     assert_eq!(report["results"][0]["id"], source.first_id);
@@ -396,7 +380,7 @@ fn archaeology_output_is_rejected_by_import_only() {
         &[
             "query",
             "--checkpoint",
-            source.frozen_first.join("current.json").to_str().unwrap(),
+            source.checkpoint.join("previous.json").to_str().unwrap(),
             "--json",
             &title_query("first"),
         ],

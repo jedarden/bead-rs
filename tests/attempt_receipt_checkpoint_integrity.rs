@@ -3,6 +3,7 @@
 use assert_cmd::Command;
 use rusqlite::{params, Connection};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
@@ -122,6 +123,94 @@ fn exact_resulting_state_survives_both_checkpoint_layouts() {
 
         assert_eq!(stored_state(target.path()), "in_progress");
     }
+}
+
+#[test]
+fn verified_set_v2_restore_checks_attempt_ids_across_shards() -> anyhow::Result<()> {
+    let source = workspace();
+    configure(source.path(), "adaptive");
+    for receipt_id in ["ao-first", "ao-second"] {
+        let issue_id = create_issue(source.path());
+        insert_outcome(source.path(), &issue_id, receipt_id);
+    }
+    // Two inline receipts together exceed the 96 KiB split threshold.
+    Connection::open(source.path().join(".beads/beads.db"))?.execute(
+        "UPDATE attempt_outcomes SET reason = ?1",
+        ["x".repeat(50 * 1024)],
+    )?;
+    Command::cargo_bin("bead")?
+        .args(["sync", "flush-only"])
+        .current_dir(source.path())
+        .assert()
+        .success();
+
+    let checkpoint = source.path().join(".beads/checkpoint");
+    let pointer_path = checkpoint.join("current.json");
+    let mut pointer: Value = serde_json::from_slice(&fs::read(&pointer_path)?)?;
+    assert_eq!(pointer["mode"], "set-v2");
+    assert_eq!(pointer["attempt_outcome_count"], 2);
+    let generation = pointer["generation_id"].as_str().unwrap().to_owned();
+    let restore = |target: &Path| {
+        Command::cargo_bin("bead")
+            .unwrap()
+            .arg("restore")
+            .arg("--source")
+            .arg(&checkpoint)
+            .args(["--generation", &generation, "--actor", "recovery-test"])
+            .current_dir(target)
+            .assert()
+    };
+    let target = workspace();
+    restore(target.path()).success();
+    let db = Connection::open(target.path().join(".beads/beads.db"))?;
+    let restored: i64 = db.query_row(
+        "SELECT COUNT(*) FROM attempt_outcomes WHERE attempt_id IN (?1, ?2)",
+        [
+            "urn:needle:attempt:ao-first",
+            "urn:needle:attempt:ao-second",
+        ],
+        |row| row.get(0),
+    )?;
+    assert_eq!(restored, 2);
+
+    // Preserve record counts, distinct receipt IDs, and valid object hashes.
+    // Only the attempt ID is now shared by the two shards and issues.
+    let manifest_path = checkpoint.join(pointer["active_root"]["path"].as_str().unwrap());
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let shard = manifest["shards"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["class"] == "attempt_outcome" && row["prefix"] == "ao-s")
+        .expect("second receipt has a separate shard");
+    assert_eq!(shard["record_count"], 1);
+    let path = checkpoint.join(shard["path"].as_str().unwrap());
+    let mut outcome: Value = serde_json::from_slice(&fs::read(path)?)?;
+    assert_eq!(outcome["attempt_outcome"]["receipt_id"], "ao-second");
+    outcome["attempt_outcome"]["attempt_id"] = "urn:needle:attempt:ao-first".into();
+    let mut data = serde_json::to_vec(&outcome)?;
+    data.push(b'\n');
+    let digest = format!("{:x}", Sha256::digest(&data));
+    let path = format!("set/shard/{digest}.jsonl");
+    fs::write(checkpoint.join(&path), &data)?;
+    shard["sha256"] = digest.into();
+    shard["path"] = path.into();
+    shard["byte_length"] = data.len().into();
+    let data = serde_json::to_vec(&manifest)?;
+    pointer["active_root"]["sha256"] = format!("{:x}", Sha256::digest(&data)).into();
+    fs::write(manifest_path, data)?;
+    fs::write(pointer_path, serde_json::to_vec(&pointer)?)?;
+
+    let rejected = workspace();
+    restore(rejected.path())
+        .failure()
+        .stderr(predicates::str::contains(
+            "duplicate attempt ID: urn:needle:attempt:ao-first",
+        ));
+    let db = Connection::open(rejected.path().join(".beads/beads.db"))?;
+    let imported: i64 = db.query_row("SELECT COUNT(*) FROM issues", [], |row| row.get(0))?;
+    assert_eq!(imported, 0);
+    Ok(())
 }
 
 #[test]
