@@ -1,5 +1,18 @@
 # bead-rs-ci-builder
 
+> **CI host change (2026-12-07):** iad-ci, where `bead-rs-ci` and the
+> one-off builder build below ran, is retired (unschedulable since
+> 2026-11-30, hard stop 2026-12-08 17:00 CT). Do not submit to it. CI moves
+> to the Argo Workflows `ci` lane on ardenone-cluster (namespace `ci`;
+> templates under `declarative-config/k8s/ardenone-cluster/ci/`; trigger
+> `argo-events/ci-generic-sensor.yml` via
+> `https://webhooks-ardenone-cluster.ardenone.com/ci-push`; read-only status
+> `kubectl --server=http://traefik-ardenone-cluster:8001 -n ci get workflows`).
+> `bead-rs-ci` is `declarative-config/docs/spot-exit/ci-move-list.md` row 5:
+> **NEEDS-PORT on ardenone-cluster**, tracked by `declarat-33d4f455`. The
+> iad-ci paths and commands below are the pre-retirement procedure; there is
+> no agent write path to the new lane, so a builder rebuild waits on that port.
+
 The digest-pinned builder image that the `bead-rs-ci` Argo WorkflowTemplate
 (iad-ci) runs its whole pipeline in. It replaces the per-run Debian apt
 install, gh install, rustup stable + clippy + rustfmt install, MSRV

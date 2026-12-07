@@ -1,6 +1,6 @@
 # bead-rs
 
-[![CI](https://img.shields.io/badge/CI-Argo_Workflows_iad--ci-EF7B4D?logo=argo&logoColor=white)](https://argo-ci.ardenone.com/workflows/argo-workflows)
+[![CI](https://img.shields.io/badge/CI-Argo_Workflows_ardenone--cluster_ci-EF7B4D?logo=argo&logoColor=white)](https://git.ardenone.com/jedarden/declarative-config/src/branch/main/docs/spot-exit/ci-move-list.md)
 
 `bead-rs` is a clean-room Rust task-coordination system for agent fleets. It
 keeps a dependency graph of work items ("beads") in SQLite, hands out exactly
