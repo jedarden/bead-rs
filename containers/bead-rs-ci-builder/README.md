@@ -1,7 +1,7 @@
 # bead-rs-ci-builder
 
-> **CI host change (2026-12-07):** iad-ci, where `bead-rs-ci` and the
-> one-off builder build below ran, is retired (unschedulable since
+> **CI host change (2026-12-07):** The former CI host, where `bead-rs-ci` and
+> the one-off builder build below ran, is retired (unschedulable since
 > 2026-11-30, hard stop 2026-12-08 17:00 CT). Do not submit to it. CI moves
 > to the Argo Workflows `ci` lane on ardenone-cluster (namespace `ci`;
 > templates under `declarative-config/k8s/ardenone-cluster/ci/`; trigger
@@ -9,18 +9,19 @@
 > `https://webhooks-ardenone-cluster.ardenone.com/ci-push`; read-only status
 > `kubectl --server=http://traefik-ardenone-cluster:8001 -n ci get workflows`).
 > `bead-rs-ci` is `declarative-config/docs/spot-exit/ci-move-list.md` row 5:
-> **NEEDS-PORT on ardenone-cluster**, tracked by `declarat-33d4f455`. The
-> iad-ci paths and commands below are the pre-retirement procedure; there is
-> no agent write path to the new lane, so a builder rebuild waits on that port.
+> **NEEDS-PORT on ardenone-cluster**, tracked by `declarat-33d4f455`. There is
+> no agent write path for a one-off Workflow in the new lane, so a builder
+> rebuild must come through its GitOps-applied template and trigger after that
+> port lands.
 
 The digest-pinned builder image that the `bead-rs-ci` Argo WorkflowTemplate
-(iad-ci) runs its whole pipeline in. It replaces the per-run Debian apt
+in the `ci` lane runs its whole pipeline in. It replaces the per-run Debian apt
 install, gh install, rustup stable + clippy + rustfmt install, MSRV
 toolchain install and `gcc-aarch64-linux-gnu` install that the workflow
 used to repeat on every run.
 
 Consumed by
-`declarative-config/k8s/iad-ci/argo-workflows/bead-rs-ci-workflowtemplate.yml`
+`declarative-config/k8s/ardenone-cluster/ci/bead-rs-ci-workflowtemplate.yml`
 as
 
 ```
@@ -29,7 +30,7 @@ ronaldraygun/bead-rs-ci-builder:<version>@sha256:<digest>
 
 The tag is for humans; **the digest is the pin**. The repo is private
 (`ronaldraygun/*` on Docker Hub), so the template carries
-`imagePullSecrets: [docker-hub-registry]`.
+`imagePullSecrets: [registry-credentials]`.
 
 ## What is pinned, and how durably
 
@@ -78,24 +79,23 @@ required default/managed ARM release builds.
 
 ## Building and pushing the image
 
-`build-image-workflow.yaml` is a **one-off** kaniko build+push Workflow.
-It is deliberately NOT ArgoCD-managed and has no trigger: the builder
-image changes rarely, and every build must be a conscious act that ends
-with the resulting digest being pinned into the WorkflowTemplate.
+`build-image-workflow.yaml` is the source manifest for a **one-off** kaniko
+build+push. It is not submitted directly by an agent: the GitOps owner ports
+the manifest into the `ci`-lane WorkflowTemplate or routes it through the
+`container-build` directory mode and the `ci-generic` trigger. Every build
+must be a conscious act that ends with the resulting digest being pinned into
+the WorkflowTemplate.
 
 ```bash
 argo lint --offline --strict <prepared-workflow.yaml>
-argo submit --kubeconfig /home/coding/.kube/iad-ci.kubeconfig \
-  --namespace argo-workflows --server-dry-run <prepared-workflow.yaml>
-argo submit --kubeconfig /home/coding/.kube/iad-ci.kubeconfig \
-  --namespace argo-workflows <prepared-workflow.yaml>
 ```
 
 Prepare a task-owned scratch copy of `build-image-workflow.yaml` with the
 full pushed source SHA, version from `VERSION`, and RFC3339 UTC build date.
-Use the installed official Argo CLI; unset unrelated `ARGO_SERVER` and
-`ARGO_TOKEN` overrides when using the kubeconfig. Submission is the approved
-one-off workflow path, not a mutation of an ArgoCD-managed resource.
+Run the lint in the task-owned scratch copy, commit and push the source, then
+let ArgoCD apply the ported template and trigger it through the approved
+`ci-generic` path. Do not apply a Workflow directly or use a retired cluster
+kubeconfig from an agent.
 
 The init container fetches exactly that revision from Forgejo (retrying
 with backoff), cross-checks the `version` parameter against the `VERSION`
@@ -146,9 +146,8 @@ written.
 3. Copy the workflow's `digest` output into this directory's
    `PROVENANCE-<new-version>.md`.
 4. Bump the `image:` line in
-   `declarative-config/k8s/iad-ci/argo-workflows/bead-rs-ci-workflowtemplate.yml`
-   to `<version>@sha256:<new digest>`; push; let ArgoCD sync
-   `argo-workflows-ns-iad-ci`.
+   `declarative-config/k8s/ardenone-cluster/ci/bead-rs-ci-workflowtemplate.yml`
+   to `<version>@sha256:<new digest>`; push; let ArgoCD sync the `ci` lane.
 5. The first run on the new image is cold (new cache key via `IDENTITY`);
    every following run on the same key is warm.
 

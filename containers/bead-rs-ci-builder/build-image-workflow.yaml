@@ -6,27 +6,25 @@
 # ends with the resulting digest being pinned into the bead-rs-ci
 # WorkflowTemplate (see README.md, "Rotating the image").
 #
-# Submit from a machine with ~/.kube/iad-ci.kubeconfig:
+# The manifest is consumed by the GitOps-applied builder template/trigger in
+# the ardenone-cluster ci lane. It is not an agent-submitted one-off workflow.
 #
-#   Prepare a scratch copy with revision/version/build-date filled in.
+# Prepare a scratch copy with revision/version/build-date filled in, then let
+# the GitOps owner apply and trigger the corresponding template:
+#
 #   argo lint --offline --strict <prepared-workflow.yaml>
-#   argo submit --kubeconfig /home/coding/.kube/iad-ci.kubeconfig \
-#     --namespace argo-workflows --server-dry-run <prepared-workflow.yaml>
-#   argo submit --kubeconfig /home/coding/.kube/iad-ci.kubeconfig \
-#     --namespace argo-workflows <prepared-workflow.yaml>
 #
 # Read the digest from the workflow's output parameter and record it in
 # PROVENANCE-<version>.md and the WorkflowTemplate pin.
 #
-# Shape mirrors the proven needle-ci-builder template (declarative-config
-# k8s/iad-ci/argo-workflows/needle-ci-builder-workflowtemplate.yml): a git
-# init-container populates a local build context so no git transport runs
-# inside kaniko, and kaniko pushes through the docker-hub-registry secret.
+# Shape mirrors the ardenone-cluster builder lane: a git init-container
+# populates a local build context so no git transport runs inside kaniko, and
+# kaniko pushes through the registry-credentials secret.
 apiVersion: argoproj.io/v1alpha1
 kind: Workflow
 metadata:
   generateName: bead-rs-ci-builder-build-
-  namespace: argo-workflows
+  namespace: ci
 spec:
   # Toolchain downloads (~2 GiB across two toolchains + four target stds)
   # plus the aarch64 cross toolchain, plus kaniko snapshotting of those
@@ -35,7 +33,21 @@ spec:
   # a budget.
   activeDeadlineSeconds: 3600
   entrypoint: build
-  serviceAccountName: argo-workflow
+  serviceAccountName: ci-workflow
+  podPriorityClassName: ci-runner
+  priority: 100
+  tolerations:
+    - key: ardenone.com/ci-runner
+      operator: Equal
+      value: "true"
+      effect: PreferNoSchedule
+  nodeSelector:
+    kubernetes.io/hostname: dell-micro-bravo
+  synchronization:
+    semaphores:
+      - configMapKeyRef:
+          name: ci-lanes
+          key: heavy
   # Successful builds are disposable; a failed kaniko or checkout pod keeps
   # its log for diagnosis (the cluster default OnPodCompletion deletes both).
   podGC:
@@ -58,7 +70,7 @@ spec:
   volumes:
     - name: docker-config
       secret:
-        secretName: docker-hub-registry
+        secretName: registry-credentials
         items:
           - key: .dockerconfigjson
             path: config.json
@@ -158,7 +170,7 @@ spec:
           - --context=dir:///build-context
           - --dockerfile=containers/bead-rs-ci-builder/Dockerfile
           # Semver tag from containers/bead-rs-ci-builder/VERSION. No :latest,
-          # no bare-SHA tag (k8s/iad-ci conventions); the consumer pins the
+          # no bare-SHA tag (ardenone-cluster CI conventions); the consumer pins the
           # digest emitted to /tmp/digest.
           - --destination=ronaldraygun/bead-rs-ci-builder:{{workflow.parameters.version}}
           - --build-arg=BUILDER_VERSION={{workflow.parameters.version}}

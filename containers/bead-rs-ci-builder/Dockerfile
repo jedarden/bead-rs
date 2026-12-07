@@ -2,7 +2,7 @@
 #
 # Replaces the per-run apt / gh / rustup installs that the bead-rs-ci
 # WorkflowTemplate previously repeated on every run. Consumed by
-# declarative-config k8s/iad-ci/argo-workflows/bead-rs-ci-workflowtemplate.yml
+# declarative-config k8s/ardenone-cluster/ci/bead-rs-ci-workflowtemplate.yml
 # as `ronaldraygun/bead-rs-ci-builder:<version>@sha256:<digest>` -- the digest
 # is the pin, the tag is for humans. See README.md in this directory for the
 # design, the rotation runbook, and measured cold/warm numbers.

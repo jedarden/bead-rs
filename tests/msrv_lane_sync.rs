@@ -4,7 +4,7 @@
 //! compile with exactly the toolchain `Cargo.toml` declares: "The lane must
 //! pin the same version the manifest declares; drift between them is a CI
 //! failure, not a doc nit." The lane's invocation lives in declarative-config
-//! (`k8s/iad-ci/argo-workflows/bead-rs-ci-workflowtemplate.yml`), outside this
+//! (`k8s/ardenone-cluster/ci/bead-rs-ci-workflowtemplate.yml`), outside this
 //! repository, so these tests enforce the in-repo half of that contract: the
 //! builder image (`containers/bead-rs-ci-builder/Dockerfile`) must install an
 //! MSRV toolchain under the exact name the manifest declares, and its

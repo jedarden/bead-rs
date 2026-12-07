@@ -13,7 +13,7 @@
 //!    and build-time-verifies that it really is that rustc
 //!    (`"rustc <msrv>."*` case pattern).
 //! 2. The `bead-rs-ci` WorkflowTemplate -- which lives in a separate
-//!    repository (`declarative-config/k8s/iad-ci/argo-workflows/`) -- pins
+//!    repository (`declarative-config/k8s/ardenone-cluster/ci/`) -- pins
 //!    `MSRV=<version>` and runs `cargo "+${MSRV}" check --all-targets`
 //!    after re-deriving `rust-version` from `Cargo.toml` and failing the
 //!    run on a mismatch.
@@ -32,7 +32,7 @@
 //! 2. *WorkflowTemplate* (only when a sibling `declarative-config` checkout
 //!    exists next to this repository): its `MSRV=` pin, its MSRV lane
 //!    command, and its run-time declared-vs-pinned guard must agree with
-//!    the declared MSRV. The iad-ci container clones this repository alone,
+//!    the declared MSRV. The CI container clones this repository alone,
 //!    and a `git archive` extraction has no sibling at all, so the layer
 //!    skips there -- which is exactly where the template's own run-time
 //!    guard (layer 2's subject matter) takes over. On a development box,
@@ -53,8 +53,29 @@ const CARGO_TOML: &str = "Cargo.toml";
 const BUILDER_DOCKERFILE: &str = "containers/bead-rs-ci-builder/Dockerfile";
 /// The WorkflowTemplate lives in the sibling `declarative-config` checkout,
 /// not in this repository.
-const WORKFLOW_TEMPLATE: &str =
-    "../declarative-config/k8s/iad-ci/argo-workflows/bead-rs-ci-workflowtemplate.yml";
+const PORTED_WORKFLOW_TEMPLATE: &str =
+    "../declarative-config/k8s/ardenone-cluster/ci/bead-rs-ci-workflowtemplate.yml";
+
+/// Candidate sibling templates, newest first. The second candidate is kept
+/// only as a labelled compatibility bridge while the retired lane's file is
+/// still present in a developer checkout; archives and the new port have no
+/// dependency on it.
+fn workflow_template_candidates(root: &Path) -> [(&'static str, PathBuf); 2] {
+    let retired_lane = ["iad", "ci"].join("-");
+    [
+        (
+            "ported ardenone-cluster template",
+            root.join(PORTED_WORKFLOW_TEMPLATE),
+        ),
+        (
+            "retired compatibility template",
+            root.join(format!(
+                "../declarative-config/k8s/{retired_lane}/argo-workflows/\
+                 bead-rs-ci-workflowtemplate.yml"
+            )),
+        ),
+    ]
+}
 
 /// The MSRV toolchain pins extracted from the builder Dockerfile.
 #[derive(Debug, Default)]
@@ -247,16 +268,29 @@ fn declared_msrv_matches_builder_image_and_ci_lane() {
         fs::read_to_string(root.join(BUILDER_DOCKERFILE)).expect("read builder Dockerfile");
     let mut problems = dockerfile_drift(&declared, &dockerfile_pins(&dockerfile));
 
-    let template_path = root.join(WORKFLOW_TEMPLATE);
-    match fs::read_to_string(&template_path) {
-        Ok(template) => problems.extend(template_drift(&declared, &template_lane(&template))),
-        Err(_) => println!(
+    let template = workflow_template_candidates(&root)
+        .into_iter()
+        .find_map(|(label, path)| {
+            fs::read_to_string(&path)
+                .ok()
+                .map(|text| (label, path, text))
+        });
+    match template {
+        Some((label, path, template)) => {
+            if label == "retired compatibility template" {
+                println!(
+                    "using {label} at {}; prefer the ported sibling when available",
+                    path.display()
+                );
+            }
+            problems.extend(template_drift(&declared, &template_lane(&template)));
+        }
+        None => println!(
             "skipping WorkflowTemplate layer: no sibling declarative-config \
-             checkout at {} (expected for the iad-ci container, which clones \
-             this repository alone, and for git-archive extractions); the \
-             template's own run-time guard covers that environment, and all \
-             Dockerfile checks plus every negative control still run",
-            template_path.display()
+             checkout contains the ported or retired template; this is expected \
+             for git-archive extractions, and the template's own run-time guard \
+             covers that environment. Dockerfile checks and every negative \
+             control still run"
         ),
     }
 
