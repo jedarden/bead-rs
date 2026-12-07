@@ -1326,6 +1326,9 @@ the canonical object `{"policy":"fifo-v1","resulting_base_status":"in_progress"}
 the event table supplies its normal origin identity and ingestion sequence.
 Optional model, harness, and harness-version values are telemetry only in the
 separate `claim_telemetry` row and do not enter selection or the audit detail.
+R043 ([ADR-026](../adr/026-per-bead-claim-eligibility.md)) amends this for
+issues that carry eligibility rules: the claimant's model, harness and effort
+then filter the ready frontier, without changing the ordering.
 
 Sections 3.5.1-3.5.9 specify the R019 extension unless a paragraph explicitly
 labels a `fifo-v1` invariant. Their intelligent-policy fields, counters,
@@ -3798,6 +3801,40 @@ regex-based baselines, not release claims.
    304 `priority:` labels across 61 workspaces are the workaround the immutable
    field produced. This supersedes R037 and ADR-007 for priority only; title,
    description and issue type stay immutable.
+
+### R043 — Per-bead claim eligibility by model, harness and effort
+
+Operator decision, 2026-12-07; decided in
+[ADR-026](../adr/026-per-bead-claim-eligibility.md); owning bead
+`beadrs-a2371462`. NEEDLE consumes it through `needle-fd7b3dd3`.
+
+The fleet now runs workers in several model, harness and effort
+configurations, and the operator's goal is to spend each week's subscription
+quota on the right work. Today every worker can claim every ready bead.
+High-effort configurations spend quota on mechanical beads, and cheap
+configurations fail research beads.
+
+- An issue may carry `allow` and `deny` rule lists. Each rule has a glob
+  pattern, with `|` alternation, for `model`, `harness` and `effort`; an
+  omitted dimension means `*`. No rules means everyone is eligible, so the
+  feature is opt-in.
+- A claimant is eligible when allow is empty or matches, and no deny rule
+  matches. Deny wins. A claimant that does not present a dimension matches
+  only `*` for it.
+- Eligibility is a ready-frontier filter inside the claim transaction and
+  never reorders. `claim` gains `--effort`. A targeted claim of an ineligible
+  issue exits 4 with `claimant_ineligible`.
+- `show` and `list --json` expose the rules. `list --ready` and `why` accept
+  the claimant triple, so consumers count eligible backlog per configuration
+  without re-implementing matching.
+- Rules are set at `create` (`--allow`/`--deny`) and changed through an
+  audited, revision-guarded `eligibility` command. Checkpoints and interchange
+  carry them, and the capability document advertises
+  `claim_eligibility: {version: 1}`.
+
+This amends §3.5 and the NEEDLE CLI contract: model and harness stop being
+telemetry-only for issues that carry rules. Workspace-level default rules
+remain an open question (ADR-026).
 
 ### Open questions
 
