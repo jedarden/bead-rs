@@ -439,14 +439,14 @@ fn detect_starvation_candidates(conn: &Connection) -> Result<Option<Vec<Starvati
     Ok(Some(diagnostics))
 }
 
-/// Log starvation diagnostic to a specific path (recommendation-only)
+/// Write the starvation diagnostic to a specific path (recommendation-only).
+///
+/// The file holds the latest diagnostic only. Every `list --ready` on a starved
+/// workspace gets here, so appending grew without bound (100 MB in one repo).
 fn log_starvation_diagnostic_to_path(
     diagnostics: &[StarvationDiagnostic],
     log_path: &std::path::Path,
 ) -> Result<()> {
-    use std::fs::OpenOptions;
-    use std::io::Write;
-
     // Create parent directory if it doesn't exist
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -457,35 +457,16 @@ fn log_starvation_diagnostic_to_path(
         })?;
     }
 
-    // Append to log file
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .map_err(|e| {
-            Error::Internal(anyhow::anyhow!(
-                "Failed to open starvation diagnostic log: {}",
-                e
-            ))
-        })?;
-
     let timestamp = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "unknown".to_string());
 
     // Log summary (diagnostic, not recovery)
-    let log_entry = format!(
+    let mut content = format!(
         "{} | Starvation diagnostic detected | {} candidate(s) identified\n",
         timestamp,
         diagnostics.len()
     );
-
-    file.write_all(log_entry.as_bytes()).map_err(|e| {
-        Error::Internal(anyhow::anyhow!(
-            "Failed to write to starvation diagnostic log: {}",
-            e
-        ))
-    })?;
 
     // Log detailed diagnostics for each bead
     for diag in diagnostics {
@@ -509,7 +490,7 @@ fn log_starvation_diagnostic_to_path(
         .collect::<Vec<_>>()
         .join(", ");
 
-        let detail_entry = format!(
+        content.push_str(&format!(
             "  - {} [{}] priority={} | {} | remedy: bead update {} --clear-assignee\n",
             diag.bead_id,
             diag.title,
@@ -520,12 +501,20 @@ fn log_starvation_diagnostic_to_path(
                 format!("excluded: {}", reasons)
             },
             diag.bead_id
-        );
-
-        file.write_all(detail_entry.as_bytes()).map_err(|e| {
-            Error::Internal(anyhow::anyhow!("Failed to write diagnostic details: {}", e))
-        })?;
+        ));
     }
+
+    // Rename into place so a concurrent reader or writer never sees half a file.
+    let temp_path = log_path.with_extension(format!("log.{}.tmp", std::process::id()));
+    std::fs::write(&temp_path, content)
+        .and_then(|()| std::fs::rename(&temp_path, log_path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temp_path);
+            Error::Internal(anyhow::anyhow!(
+                "Failed to write starvation diagnostic log: {}",
+                e
+            ))
+        })?;
 
     Ok(())
 }

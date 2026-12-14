@@ -145,6 +145,24 @@ fn test_fallback_activates_on_empty_ready_frontier_with_assigned_open_beads() {
         "Log should indicate this is a diagnostic, not a recovery"
     );
 
+    // A second look replaces the diagnostic: the file must not grow per call
+    issues::list_issues(&conn, None, None, true, false, 10, false).unwrap();
+    let log_content = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(
+        log_content
+            .matches("Starvation diagnostic detected")
+            .count(),
+        1,
+        "Log should hold only the latest diagnostic"
+    );
+    assert!(log_content.contains("test-bead-001") && log_content.contains("test-bead-002"));
+    let names: Vec<_> = std::fs::read_dir(log_path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(names.is_empty(), "temp files left behind: {names:?}");
+
     // Verify the old fallback log was NOT created (behavior changed in 53dade0)
     let old_log_path = workspace_path.join(".beads/diagnostics/pluck-fallback.log");
     assert!(
