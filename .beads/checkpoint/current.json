@@ -1,22 +1,22 @@
 {
   "active_root": {
-    "path": "set/manifest-gen-05505002c9a965b60d1d2b7bf4c37ca6.json",
-    "sha256": "4537143e5eee083dcf70729bd8e5b44e86fb7adc43bcce894aa5e964b5b58b39"
+    "path": "set/manifest-gen-d696a47e287a7885c6978428bfa58f87.json",
+    "sha256": "29a42f286a4c3e9fcfbf2e99cd430a6a03fe733636d1d757f23e451cc5a4a8f5"
   },
   "added_paths": [],
-  "attempt_outcome_count": 534,
-  "created_at": "2026-12-20T05:57:02.636327484Z",
+  "attempt_outcome_count": 535,
+  "created_at": "2026-12-20T06:30:45.181122086Z",
   "deleted_paths": [],
-  "event_count": 12655,
+  "event_count": 12661,
   "format": "checkpoint-set-v2",
-  "generation_id": "gen-05505002c9a965b60d1d2b7bf4c37ca6",
+  "generation_id": "gen-d696a47e287a7885c6978428bfa58f87",
   "issue_count": 1006,
   "mode": "set-v2",
   "receipt_count": 5,
   "redaction_record_count": 0,
   "replaced_paths": [],
   "schema_version": 1,
-  "snapshot_sequence": 31000,
+  "snapshot_sequence": 31006,
   "store_uuid": "1c4f5d56-dcff-cbc5-ddf9-c536653c45f4",
-  "total_record_count": 14200
+  "total_record_count": 14207
 }
