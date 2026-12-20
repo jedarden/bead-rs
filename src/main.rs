@@ -13,6 +13,7 @@ mod profile;
 mod scan;
 mod service;
 mod store;
+mod trace;
 
 use crate::cli::{Cli, Command};
 use crate::error::{Error, Result};
@@ -816,6 +817,12 @@ fn execute_command(mut cli: Cli) -> Result<()> {
     if matches!(cli.command, Command::Fleet(_)) {
         return dispatch_command(cli).map(|_| ());
     }
+    // Trace pruning changes only ignored runtime output. It does not enter
+    // the SQLite mutation/publication path or secret preflight.
+    if matches!(cli.command, Command::Trace(_)) {
+        store::set_skip_foreign_workspaces(cli.skip_foreign_workspace);
+        return dispatch_command(cli).map(|_| ());
+    }
     resolve_text_inputs(&mut cli)?;
     // Read once, before the mutation lock and secret preflight: the scanner
     // and service must consume the same bytes, including stdin and large files.
@@ -936,6 +943,7 @@ fn dispatch_command(cli: Cli) -> Result<bool> {
         Command::Ref(opts) => cmd_ref(opts).map(|_| false),
         Command::Manifest(opts) => cmd_manifest(opts).map(|_| false),
         Command::Sync(opts) => cmd_sync(opts).map(|_| false),
+        Command::Trace(cli::TraceCommand::Prune(opts)) => trace::prune(opts).map(|_| false),
         Command::Doctor(opts) => cmd_doctor(opts).map(|_| false),
         Command::Fleet(opts) => cmd_fleet(opts).map(|_| false),
         Command::Capabilities(opts) => cmd_capabilities(opts).map(|_| false),

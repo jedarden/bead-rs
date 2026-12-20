@@ -314,6 +314,18 @@ other task tracker. These conventions catch people out:
 | Manual blocking | `bead list --blocked` shows manually blocked open issues; `--status blocked` is an alias |
 | Effective status | JSON output includes `manual_blocked` (bool) and `effective_status` (shows "blocked" when manually blocked) |
 
+## Local trace retention
+
+`bead trace prune --dry-run --json` previews cleanup of local attempt output
+under `.beads/traces/`. The command retains recent output for 30 days and the
+three newest completed attempts per bead by default. Run `bead trace prune`
+to remove eligible output, or set `--keep-days`, `--keep-per-bead`, and
+`--max-bytes` for an explicit workspace budget. `--max-bytes` may trim older
+completed attempts inside the per-bead allowance, but never recent or active
+output. The summary reports when protected output keeps the budget from being
+met. Attempt history, metadata, recovery patches, the SQLite store, and the
+checkpoint are preserved. See [the trace retention contract](research/specs/trace-retention-v1.md).
+
 ## Documentation
 
 - `bead --help` for the command inventory; `bead <COMMAND> --help` for the full

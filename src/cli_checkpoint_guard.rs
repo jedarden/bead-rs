@@ -81,6 +81,7 @@ fn policy(command: &Command) -> Option<bool> {
         | Command::Ready(_)
         | Command::Search(_)
         | Command::Fleet(_)
+        | Command::Trace(_)
         | Command::Capabilities(_)
         | Command::Schema(_)
         | Command::Query(_)

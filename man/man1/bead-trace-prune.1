@@ -1,0 +1,32 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH "bead trace prune" 1  "bead trace prune " 
+.SH NAME
+bead trace prune \- Prune completed attempt output
+.SH SYNOPSIS
+\fBbead trace prune\fR [\fB\-\-keep\-days\fR] [\fB\-\-keep\-per\-bead\fR] [\fB\-\-max\-bytes\fR] [\fB\-\-dry\-run\fR] [\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Remove eligible old prompt, stdout, stderr, and trace payload files from a native workspace. By default, keep 30 days of output and the three newest completed attempts per bead. An optional \-\-max\-bytes trims more aged output toward a byte target; the summary reports when protected output keeps that target unmet. History, metadata, recovery patches, and the SQLite store and checkpoint are preserved. The command records local audit lines for removals.
+.PP
+EXAMPLES:
+  bead trace prune \-\-dry\-run \-\-json
+  bead trace prune \-\-keep\-days 14 \-\-keep\-per\-bead 2 \-\-max\-bytes 1073741824 \-\-json
+.SH OPTIONS
+.TP
+\fB\-\-keep\-days\fR \fI<KEEP_DAYS>\fR [default: 30]
+Keep attempt output completed in the last N days (default: 30)
+.TP
+\fB\-\-keep\-per\-bead\fR \fI<KEEP_PER_BEAD>\fR [default: 3]
+Keep the N newest attempts per bead unless a byte budget needs older output (default: 3)
+.TP
+\fB\-\-max\-bytes\fR \fI<MAX_BYTES>\fR
+Also trim older completed output toward this trace byte budget
+.TP
+\fB\-\-dry\-run\fR
+Show the proposed removals without changing files
+.TP
+\fB\-\-json\fR
+Render a JSON summary
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)

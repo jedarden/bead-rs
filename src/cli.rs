@@ -379,6 +379,14 @@ LAYOUT (checkpoint-set-v2):
     )]
     Sync(SyncCommand),
 
+    /// Inspect or retire local attempt output
+    #[command(
+        subcommand,
+        about = "Inspect or retire local attempt output",
+        long_about = "Maintain local output under .beads/traces without changing the native store or checkpoint. Trace history, metadata, recovery patches, and recent output are retained. Run `bead trace prune --dry-run --json` to preview a workspace before pruning."
+    )]
+    Trace(TraceCommand),
+
     Doctor(DoctorOptions),
 
     /// Inspect native workspaces below a filesystem root without changing them
@@ -538,6 +546,40 @@ or ineffective settings and never changes whether a bead is claimable.
   bead policy check [--format text|json]"
     )]
     Policy(PolicyCommand),
+}
+
+/// Local runtime trace maintenance. Traces are outside the native store and checkpoint.
+#[derive(Subcommand, Debug)]
+pub enum TraceCommand {
+    /// Prune completed attempt output by age, per-bead count, and optional byte budget
+    #[command(
+        about = "Prune completed attempt output",
+        long_about = "Remove eligible old prompt, stdout, stderr, and trace payload files from a native workspace. By default, keep 30 days of output and the three newest completed attempts per bead. An optional --max-bytes trims more aged output toward a byte target; the summary reports when protected output keeps that target unmet. History, metadata, recovery patches, and the SQLite store and checkpoint are preserved. The command records local audit lines for removals.\n\nEXAMPLES:\n  bead trace prune --dry-run --json\n  bead trace prune --keep-days 14 --keep-per-bead 2 --max-bytes 1073741824 --json"
+    )]
+    Prune(TracePruneOptions),
+}
+
+#[derive(Args, Debug)]
+pub struct TracePruneOptions {
+    /// Keep attempt output completed in the last N days (default: 30)
+    #[arg(long, default_value_t = 30)]
+    pub keep_days: u64,
+
+    /// Keep the N newest attempts per bead unless a byte budget needs older output (default: 3)
+    #[arg(long, default_value_t = 3)]
+    pub keep_per_bead: usize,
+
+    /// Also trim older completed output toward this trace byte budget
+    #[arg(long)]
+    pub max_bytes: Option<u64>,
+
+    /// Show the proposed removals without changing files
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Render a JSON summary
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Read-only views composed from all bead-rs workspaces under a root.
