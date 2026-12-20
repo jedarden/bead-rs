@@ -959,6 +959,14 @@ fn registry() -> Vec<RegisteredCommand> {
             },
         },
         RegisteredCommand {
+            path: "bead trace prune",
+            class: NonMutating,
+            reason: "retires on-disk attempt trace payloads only; traces are not state \
+                     the forensic checkpoint carries, and the command audits locally \
+                     rather than appending an issue event",
+            invoke: |_| vec!["trace".into(), "prune".into(), "--dry-run".into()],
+        },
+        RegisteredCommand {
             path: "bead sync status",
             class: NonMutating,
             reason: "read-only checkpoint freshness report",
